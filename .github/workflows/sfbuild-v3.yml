@@ -1,13 +1,17 @@
 name: SFBuild V3
 
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       platform:
         description: Plataformas
         type: choice
         default: all
-        options: [all, linux, windows, macos]
+        options: [all, linux, windows, macos, formal]
       scale:
         description: Incluir 1500 tarefas com 1024 dependências no Linux GCC
         type: boolean
@@ -16,12 +20,25 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: sfbuild-v3-${{ github.event_name }}-${{ github.ref }}-${{ inputs.platform || 'all' }}-${{ inputs.scale || false }}
+  cancel-in-progress: true
+
 jobs:
-  coverage:
-    name: Linux · GCC e cobertura
-    if: inputs.platform == 'all' || inputs.platform == 'linux'
-    runs-on: ubuntu-24.04
+  linux:
+    name: Linux · ${{ matrix.name }}
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'linux'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, cc: gcc, suite: coverage, name: GCC x64 e cobertura}
+          - {runner: ubuntu-24.04, cc: clang, suite: sanitize, name: Clang x64 ASan e UBSan}
+          - {runner: ubuntu-24.04-arm, cc: gcc, suite: native, name: GCC ARM64}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
+    env:
+      CC: ${{ matrix.cc }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -29,10 +46,13 @@ jobs:
       - name: Conferir o header e testar o núcleo
         shell: bash
         run: |
+          uname -m
+          "$CC" --version
           python3 tools/amalgamate.py --check
-          gcc -std=c11 -Wall -Wextra -Werror -Idist tests/v3/kernel.c -o "$RUNNER_TEMP/kernel"
+          "$CC" -std=c11 -Wall -Wextra -Werror -Idist tests/v3/kernel.c -o "$RUNNER_TEMP/kernel"
           "$RUNNER_TEMP/kernel"
       - name: Suíte, oráculo incremental e cobertura por módulo
+        if: matrix.suite == 'coverage'
         shell: bash
         env:
           SCALE: ${{ inputs.scale }}
@@ -41,25 +61,57 @@ jobs:
           if [[ "$SCALE" == "true" ]]; then args+=(--scale); fi
           python3 -u tools/coverage_v3.py "${args[@]}"
 
-  sanitizers:
-    name: Linux · Clang, ASan e UBSan
-    if: inputs.platform == 'all' || inputs.platform == 'linux'
+      - name: Suíte instrumentada
+        if: matrix.suite == 'sanitize'
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: python3 -u tests/run.py --sanitize --rounds 12
+      - name: Suíte nativa e oráculo incremental
+        if: matrix.suite == 'native'
+        run: python3 -u tests/run.py --rounds 12
+
+  formal:
+    name: Linux · Lean e CBMC
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'linux' || inputs.platform == 'formal'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-      - name: Suíte instrumentada
-        env:
-          CC: clang
-          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: python3 -u tests/run.py --sanitize --rounds 12
+      - name: Cache dos arquivos de instalação
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sf3-formal
+          key: sf3-ubuntu-24.04-x64-lean-4.37.1-cbmc-6.11.0
+      - name: Baixar e conferir as toolchains
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.cache/sf3-formal" "$RUNNER_TEMP/lean"
+          cd "$HOME/.cache/sf3-formal"
+          if [[ ! -f lean.tar.zst ]]; then
+            curl -fsSL --retry 3 -o lean.tar.zst https://github.com/leanprover/lean4/releases/download/v4.37.1/lean-4.37.1-linux.tar.zst
+          fi
+          if [[ ! -f cbmc.deb ]]; then
+            curl -fsSL --retry 3 -o cbmc.deb https://github.com/diffblue/cbmc/releases/download/cbmc-6.11.0/ubuntu-24.04-cbmc-6.11.0-Linux.deb
+          fi
+          echo 'dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1  lean.tar.zst' | sha256sum -c -
+          echo 'b3721aa541038384d7801ea3aeabbcddc3e8845ac8f1cbff637cf8dec7481ac8  cbmc.deb' | sha256sum -c -
+          tar --zstd -xf lean.tar.zst -C "$RUNNER_TEMP/lean" --strip-components=1
+          dpkg-deb -x cbmc.deb "$RUNNER_TEMP/cbmc"
+          echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/cbmc/usr/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/cbmc/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+      - name: Provas Lean, verificação limitada em C e teste do núcleo
+        run: |
+          lean --version
+          cbmc --version
+          python3 -u tools/verify_v3.py
 
   macos:
-    name: macOS · Apple Clang
-    if: inputs.platform == 'all' || inputs.platform == 'macos'
+    name: macOS · Apple Clang ARM64
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos'
     runs-on: macos-15
     timeout-minutes: 15
     steps:
@@ -80,8 +132,14 @@ jobs:
           done
 
   windows:
-    name: Windows · MSVC x64
-    if: inputs.platform == 'all' || inputs.platform == 'windows'
+    name: Windows · ${{ matrix.driver }} x64
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {cc: cl, driver: msvc}
+          - {cc: clang-cl, driver: clang-cl}
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -92,8 +150,11 @@ jobs:
           GIT_CONFIG_VALUE_0: 'false'
         with:
           persist-credentials: false
-      - name: Núcleo, Win32 e ferramentas cl, lib e link
+      - name: Núcleo, Win32, biblioteca e executável
         shell: cmd
+        env:
+          COMPILER: ${{ matrix.cc }}
+          DRIVER: ${{ matrix.driver }}
         run: |
           python tools\amalgamate.py --check || exit /b 1
           "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath > "%RUNNER_TEMP%\vsroot.txt" || exit /b 1
@@ -103,14 +164,14 @@ jobs:
           call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           set "OUT=%RUNNER_TEMP%\sf3"
           mkdir "%OUT%\win32" || exit /b 1
-          mkdir "%OUT%\msvc" || exit /b 1
+          mkdir "%OUT%\adapter" || exit /b 1
           set "FLAGS=/nologo /std:c11 /utf-8 /D_CRT_SECURE_NO_WARNINGS /I dist"
-          cl %FLAGS% tests\v3\kernel.c /Fo"%OUT%\kernel.obj" /Fe"%OUT%\kernel.exe" || exit /b 1
-          cl %FLAGS% tests\win32.c /Fo"%OUT%\win32.obj" /Fe"%OUT%\win32.exe" || exit /b 1
-          cl %FLAGS% tests\toolchains.c /Fo"%OUT%\tools.obj" /Fe"%OUT%\tools.exe" || exit /b 1
+          %COMPILER% %FLAGS% tests\v3\kernel.c /Fo"%OUT%\kernel.obj" /Fe"%OUT%\kernel.exe" || exit /b 1
+          %COMPILER% %FLAGS% tests\win32.c /Fo"%OUT%\win32.obj" /Fe"%OUT%\win32.exe" || exit /b 1
+          %COMPILER% %FLAGS% tests\toolchains.c /Fo"%OUT%\tools.obj" /Fe"%OUT%\tools.exe" || exit /b 1
           cd /d "%OUT%" || exit /b 1
           kernel.exe || exit /b 1
           cd /d "%OUT%\win32" || exit /b 1
           ..\win32.exe || exit /b 1
-          cd /d "%OUT%\msvc" || exit /b 1
-          ..\tools.exe msvc || exit /b 1
+          cd /d "%OUT%\adapter" || exit /b 1
+          ..\tools.exe %DRIVER% || exit /b 1

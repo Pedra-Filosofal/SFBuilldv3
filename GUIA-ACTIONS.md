@@ -1,26 +1,28 @@
 # SFBuild V3 no GitHub Actions
 
-O workflow foi preparado para a árvore da V3 Alpha 6. A V2 e suas toolchains são independentes deste pacote. O motor e os testes originais da Alpha 6 foram preservados.
+O [workflow SFBuild V3](.github/workflows/sfbuild-v3.yml) roda em pushes na `main` e em pull requests destinados a ela. Cada execução automática inclui os sete jobs abaixo. Uma falha em um compilador não cancela os outros. Uma atualização da mesma branch ou do mesmo pull request cancela a execução anterior daquele evento.
 
-## Primeiro uso
+## Execução manual
 
-1. Para começar do zero, extraia o pacote completo na raiz de um repositório privado. Se a V3 já estiver lá, use apenas o pacote de integração. Preserve a pasta oculta `.github` e mantenha `src`, `dist`, `tools` e `tests` no mesmo nível que ela.
-2. Na branch padrão, inclua o arquivo `.github/workflows/sfbuild-v3.yml` e seus auxiliares `tools/coverage_v3.py` e `tests/v3/kernel.c`. Confira se o Git rastreia também `dist/sf_build_v3.h`. Um padrão global de exclusão para `dist/` pode omitir esse arquivo.
-3. Com o Actions habilitado e permissão de escrita, abra **Actions → SFBuild V3 → Run workflow**. Escolha a branch e `linux` para testar a suíte e a cobertura primeiro. Use `all` para incluir Windows e macOS. Marque `scale` se quiser exercitar as 1.500 tarefas com 1.024 dependências cada no Linux GCC.
-4. Confira o resumo da execução e, em caso de falha, abra o primeiro passo que falhou. A etapa de cobertura imprime os números das linhas sem execução de cada arquivo em `src/`.
+Em [Actions → SFBuild V3](https://github.com/Pedra-Filosofal/SFBuilldv3/actions/workflows/sfbuild-v3.yml), clique em **Run workflow**, selecione a branch e escolha `all`, `linux`, `windows`, `macos` ou `formal`. A opção `linux` inclui as verificações formais. A opção `formal` executa somente Lean, CBMC e o teste C do núcleo.
 
-O acionamento é manual. Um push sozinho não inicia os testes. O workflow solicita apenas leitura do conteúdo e não persiste credenciais do checkout. Os runners do GitHub recebem o código do repositório selecionado. O workflow não exige tokens pessoais nem publica pacotes.
+A opção `scale` adiciona 1.500 tarefas com 1.024 dependências cada ao job de cobertura em Linux x64. Para usá-la, escolha `linux` ou `all`. O teste de escala fica desligado nas execuções automáticas.
 
 ## O que cada job verifica
 
-| Job | Escopo |
+| Ambiente | Testes |
 |---|---|
-| Linux GCC | Consistência do header, teste do núcleo, suíte da V3, 20 comparações incrementais contra builds GCC limpos e cobertura com gcov |
-| Linux Clang | Suíte com ASan, detecção de vazamentos e UBSan. Os programas de referência continuam sendo compilados por GCC |
-| macOS Apple Clang | Núcleo, API, pool com transporte simulado, recuperação e certificados em diretórios isolados |
-| Windows MSVC x64 | Núcleo, Win32, variáveis de ambiente, substituição de arquivos, compilação, biblioteca e link com cl, lib e link |
+| Ubuntu 24.04 x64 com GCC | Núcleo, suíte completa, 20 rodadas do oráculo incremental e cobertura por módulo com gcov |
+| Ubuntu 24.04 x64 com Clang | Núcleo e suíte com ASan, detecção de vazamentos, UBSan e 12 rodadas do oráculo |
+| Ubuntu 24.04 ARM64 com GCC | Núcleo, suíte nativa e 12 rodadas do oráculo |
+| Ubuntu 24.04 x64 com Lean e CBMC | Modelo de reuso e aceitação, verificação limitada do código C com dois produtos e teste C do núcleo |
+| macOS 15 ARM64 com Apple Clang | Núcleo, API, pool com transporte simulado, recuperação e certificados |
+| Windows Server 2025 x64 com MSVC | Núcleo, Win32, compilação, biblioteca estática, link, reuso e limpeza com `cl`, `lib` e `link` |
+| Windows Server 2025 x64 com clang-cl | Mesmos testes com `clang-cl`, `llvm-lib` e `lld-link` |
 
-O teste adicional do núcleo percorre 32.768 combinações de dois produtos, conclusão, confirmação e estabilidade do contexto. É um teste finito da API C. A verificação com Lean e CBMC da V2, os fuzzers e os testes de SSH em hosts distintos ficam fora deste workflow.
+Todos os jobs conferem a consistência de `dist/sf_build_v3.h` com `src/`. O teste C do núcleo percorre 32.768 combinações. O oráculo compara os produtos incrementais com builds limpos em GCC. O resumo da execução mostra a cobertura e o log do gcov lista as linhas sem execução.
+
+O workflow usa `contents: read` e o checkout não persiste credenciais. O job formal baixa Lean 4.37.1 e CBMC 6.11.0 para Linux e confere o SHA-256 dos arquivos antes da extração, inclusive quando os recupera do cache. A pasta local `toolchains/` não é enviada ao GitHub.
 
 ## Reprodução local em Linux
 

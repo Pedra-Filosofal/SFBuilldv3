@@ -271,6 +271,8 @@ O histórico `SF3H` versão 2 é indexado por caminho de saída. Um dicionário 
 
 ## Desenvolvimento e validação
 
+O [GitHub Actions](GUIA-ACTIONS.md) testa a V3 em Linux, Windows e macOS a cada push na `main` e em pull requests para ela. O guia mostra como rodar uma plataforma isolada, a verificação formal ou o teste de escala.
+
 ### Ambiente local no Windows
 
 Use Python 3.9+ e GCC/MinGW no `PATH`. A V3 usa cópias portáteis do Lean 4.37.1 (com Lake) e do CBMC 6.11.0 em `toolchains/`. Essa pasta fica fora do Git. Em um clone novo, copie as ferramentas da V2 uma vez, a partir da raiz da V3.
