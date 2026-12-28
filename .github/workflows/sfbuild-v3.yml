@@ -1,0 +1,116 @@
+name: SFBuild V3
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Plataformas
+        type: choice
+        default: all
+        options: [all, linux, windows, macos]
+      scale:
+        description: Incluir 1500 tarefas com 1024 dependências no Linux GCC
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    name: Linux · GCC e cobertura
+    if: inputs.platform == 'all' || inputs.platform == 'linux'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Conferir o header e testar o núcleo
+        shell: bash
+        run: |
+          python3 tools/amalgamate.py --check
+          gcc -std=c11 -Wall -Wextra -Werror -Idist tests/v3/kernel.c -o "$RUNNER_TEMP/kernel"
+          "$RUNNER_TEMP/kernel"
+      - name: Suíte, oráculo incremental e cobertura por módulo
+        shell: bash
+        env:
+          SCALE: ${{ inputs.scale }}
+        run: |
+          args=(--rounds 20)
+          if [[ "$SCALE" == "true" ]]; then args+=(--scale); fi
+          python3 -u tools/coverage_v3.py "${args[@]}"
+
+  sanitizers:
+    name: Linux · Clang, ASan e UBSan
+    if: inputs.platform == 'all' || inputs.platform == 'linux'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Suíte instrumentada
+        env:
+          CC: clang
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: python3 -u tests/run.py --sanitize --rounds 12
+
+  macos:
+    name: macOS · Apple Clang
+    if: inputs.platform == 'all' || inputs.platform == 'macos'
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Núcleo, API, distribuição simulada e certificados
+        shell: bash
+        run: |
+          python3 tools/amalgamate.py --check
+          temp="$(mktemp -d "$RUNNER_TEMP/sf3.XXXXXX")"
+          temp="$(cd "$temp" && pwd -P)"
+          for src in v3/kernel api alpha5 alpha6; do
+            testdir="$temp/$src"
+            mkdir -p "$testdir"
+            clang -std=c11 -Wall -Wextra -Idist "tests/$src.c" -o "$testdir/check"
+            (cd "$testdir" && ./check)
+          done
+
+  windows:
+    name: Windows · MSVC x64
+    if: inputs.platform == 'all' || inputs.platform == 'windows'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          persist-credentials: false
+      - name: Núcleo, Win32 e ferramentas cl, lib e link
+        shell: cmd
+        run: |
+          python tools\amalgamate.py --check || exit /b 1
+          "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath > "%RUNNER_TEMP%\vsroot.txt" || exit /b 1
+          set "VSROOT="
+          set /p VSROOT=<"%RUNNER_TEMP%\vsroot.txt"
+          if not defined VSROOT exit /b 1
+          call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          set "OUT=%RUNNER_TEMP%\sf3"
+          mkdir "%OUT%\win32" || exit /b 1
+          mkdir "%OUT%\msvc" || exit /b 1
+          set "FLAGS=/nologo /std:c11 /utf-8 /D_CRT_SECURE_NO_WARNINGS /I dist"
+          cl %FLAGS% tests\v3\kernel.c /Fo"%OUT%\kernel.obj" /Fe"%OUT%\kernel.exe" || exit /b 1
+          cl %FLAGS% tests\win32.c /Fo"%OUT%\win32.obj" /Fe"%OUT%\win32.exe" || exit /b 1
+          cl %FLAGS% tests\toolchains.c /Fo"%OUT%\tools.obj" /Fe"%OUT%\tools.exe" || exit /b 1
+          cd /d "%OUT%" || exit /b 1
+          kernel.exe || exit /b 1
+          cd /d "%OUT%\win32" || exit /b 1
+          ..\win32.exe || exit /b 1
+          cd /d "%OUT%\msvc" || exit /b 1
+          ..\tools.exe msvc || exit /b 1

@@ -1,0 +1,19 @@
+x86_64-windows-gnu object OK
+aarch64-macos object OK
+x86_64-linux-musl object OK
+x86_64-windows-gnu win32 tests object OK
+x86_64-windows-gnu toolchains tests object OK
+Linux x86_64 musl, forced fallback for umask (alpha4)
+Rollback: EIO at each sibling, unchanged original inode and timestamps OK
+NAME_MAX: 255-byte output, incremental replacement and repair without commit OK
+umask: local invalidation and shared separation across two masks OK
+Mixed repair + execution: one checkpoint, new object cached OK
+Depfile escapes: double backslash, colon and space OK
+SSH: tool vs client diagnostic, leading hyphen refused, sh/bash acknowledgement OK
+Archive adapter: default rcs, explicit deterministic and portable modes OK
+Linux x86_64 musl, forced fallback for umask (alpha5)
+Worker pool: live slot bounds, -j, quoting, umask, no-op, identity and invalid pools OK
+Recovery: legacy and current guards, full preflight, partial denial, mutation and links OK
+Mapped workspace: POSIX mount with quote/space and absolute depfile normalization OK
+Linux x86_64 musl, forced fallback for umask (alpha6)
+Certificates: cold, subsets, retired outputs, trees, projected inputs, missing state, E1, guard, visitor stop and cause chains OK

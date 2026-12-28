@@ -1,0 +1,45 @@
+pure kernel: 256 combinations
+API: demand, early cutoff, repair, E1, cancellation, graph, keep-going, trees, fake SSH OK
+Ownership: retired outputs, depfile membership and cleanup preflight OK
+Multiple outputs: selection, CSR, depfile, cutoff, graph, repair, E1, rollback, verify and clean OK
+Mixed outputs: executable mode, tree, selective repair and invalid stage OK
+Projections: existence, metadata, content, mode, explicit depfile input, generated inputs and verify OK
+Native: custom generator + generated C/header + ordered archive/shared link, incremental updates and rollback OK
+Shared trees: empty dirs, typed siblings, modes, leaf dedup, missing bytes and invalid tree index OK
+Shared API: multiple products, CAS dedup, permissions, partial repair, E1, failure rollback OK
+Shared conflict: inconsistent forced results quarantined before a third cold build OK
+Shared policies: scope, readonly, metadata exclusion, toolchain identity, failed verify OK
+Worker pool: live slot bounds, -j, quoting, umask, no-op, identity and invalid pools OK
+Recovery: legacy and current guards, full preflight, partial denial, mutation and links OK
+Mapped workspace: POSIX mount with quote/space and absolute depfile normalization OK
+Certificates: cold, subsets, retired outputs, trees, projected inputs, missing state, E1, guard, visitor stop and cause chains OK
+Rollback: EIO at each sibling, unchanged original inode and timestamps OK
+NAME_MAX: 255-byte output, incremental replacement and repair without commit OK
+umask: local invalidation and shared separation across two masks OK
+Mixed repair + execution: one checkpoint, new object cached OK
+Depfile escapes: double backslash, colon and space OK
+SSH: tool vs client diagnostic, leading hyphen refused, sh/bash acknowledgement OK
+Archive adapter: default rcs, explicit deterministic and portable modes OK
+kqueue simulation: EINTR, poll, fresh changelist and exact PID OK
+kqueue simulation: EINTR, poll, fresh changelist and exact PID OK
+Certificates: independent checks, stale cases, malformed wire/aux, causes, redaction and local/SSH/shared provenance OK
+Pool CLI: disconnects, fenced commands, recovery, rollback, offline reuse and shared hits OK
+MSVC fixture: BOM/Unicode, source, PCH, invalid JSON, rollback, shared reuse, CL compdb OK
+Alpha 4: stable local identity, readonly toggle and executable suffix OK
+Single dependency list: competing writers, old index, damaged suffix, repair and group modes OK
+Alpha 4: -I-, inside/absolute/sibling/parent roots and optional headers OK
+Alpha 4: GCC depfiles with literal colon, backslash and space, checkpoint, hints OK
+Shared GCC: copied store, 3 cold hits, depfiles, edits, scope, readonly and commit barrier OK
+Shared integrity: bad checksums, swapped keys, truncated records, bad hints, lost blobs and unavailable store OK
+Shared concurrency: 6 writers, 1 cold reader and no temporary files OK
+Shared identity: executable bytes, negative lookups and header variants OK
+CLI: order, queries, reproducibility, rollback, ownership, state integrity and profiles OK
+Toolchain: invocation alias and nondeterministic compiler OK
+Negative lookups: literal, macro and comment with and without cache OK
+Concurrent builds: 5 processes, 14 starts, 56 reuses, -j3 OK
+Archive: explicit link dependency OK
+Native example: 5 cold starts, 0 unchanged, 4 on edit, verify and clean OK
+Oracle: 40 byte comparisons with fresh GCC builds and 40 no-ops OK
+scale: 1500 tasks x 1024 dependencies | 7427585 bytes | 2 no-ops OK
+scale certificate: 6435789 bytes | valid then stale OK
+SFBuild V3 suite OK

@@ -1,0 +1,3 @@
+OpenSSH loopback: recorded worker attribution and offline certification OK
+OpenSSH loopback: two host aliases, plan, build, offline reuse, verify, mixed slots and alternate mount OK
+OpenSSH loopback: failed mount, preserved history, fenced clean and confirmed recovery OK

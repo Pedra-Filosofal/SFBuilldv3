@@ -1,0 +1,329 @@
+#if defined(SF_BUILD_IMPLEMENTATION) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
+#if defined(SF_BUILD_IMPLEMENTATION) && defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#ifndef SF_BUILD_V3_H
+#define SF_BUILD_V3_H
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define SF_BUILD_VERSION "3.0.0-alpha.6"
+/* Block-scoped C compound literal. Keep its enclosing block alive for the call. */
+#define SF_ARGS(...) ((const char *const[]){__VA_ARGS__, NULL})
+
+/* Pure semantics. All values are borrowed. A missing previous value means cold.
+   Only a validated accepted record may serve as previous evidence. */
+typedef enum { SF_ERROR = -1, SF_REUSED, SF_EXECUTED, SF_PENDING } SF_Result;
+typedef enum {
+    SF_MATCH,
+    SF_COLD,
+    SF_ACTION_CHANGED,
+    SF_MISSING,
+    SF_PRODUCT_CHANGED,
+    SF_FORCED,
+    SF_BLOCKED,
+    SF_INCOMPLETE,
+    SF_UNSTABLE,
+    SF_UNCONFIRMED
+} SF_Reason;
+typedef struct {
+    unsigned char bytes[32];
+} SF_Digest;
+typedef struct {
+    SF_Digest action, product;
+    bool complete, present;
+} SF_Evidence;
+typedef struct {
+    SF_Result result;
+    SF_Reason reason;
+} SF_FpDiag;
+typedef struct {
+    SF_Digest context_before, context_after;
+    const SF_Evidence *produced, *observed;
+    size_t count;
+    bool completed, fenced;
+} SF_Acceptance;
+SF_FpDiag sf_decide(const SF_Evidence *current, const SF_Evidence *previous);
+SF_FpDiag sf_accept(const SF_Acceptance *check);
+const char *sf_reason(SF_Reason reason);
+
+/* All vectors of strings are NULL terminated, borrowed until return.
+   Workspace paths use canonical relative names and / as separator.
+   A search root may be a disjoint canonical absolute directory. External
+   dependencies in compiler depfiles may be absolute. The source namespace
+   and explicit include roots must include every mutable lookup directory. The caller owns and
+   stabilizes the workspace, tools, environment and any implicit dependencies.
+   Specify .output plus policy.publication, or .outputs plus output_count.
+   Use one standalone token per output: {out:0}, {out:1}, ... ({out} aliases
+   slot zero) and, with discovery, one {dep}. CL-style drivers also accept
+   /Fo{out}, /OUT:{out} and /clang:{dep}. A task runs once for all slots.
+   Recipes must write only those temporary paths, stop all work on exit and
+   produce the same result regardless of the chosen temporary filename.
+   Inputs of generated files are always explicit graph edges. */
+/* MSVC JSON must name inputs[0] as Source. */
+typedef enum { SF_DEP_NONE, SF_DEP_GNU, SF_DEP_MSVC } SF_Discovery;
+typedef enum { SF_FILE, SF_PROGRAM, SF_TREE } SF_Publication;
+typedef struct {
+    const char *path;
+    SF_Publication kind;
+} SF_Output;
+/* An explicit projection certifies independence of omitted properties.
+   DEFAULT covers bytes and mode, CONTENT ignores mode, STAMP uses metadata,
+   EXISTS allows a missing external file and only observes presence. */
+typedef enum { SF_DEFAULT, SF_CONTENT, SF_STAMP, SF_EXISTS } SF_Projection;
+typedef enum { SF_DRIVER_GNU, SF_DRIVER_MSVC, SF_DRIVER_CLANG_CL } SF_Driver;
+typedef struct {
+    const char *identity; /* SDK/ABI and other implicit inputs */
+    SF_Driver driver;
+    const char *compiler, *linker, *archiver;
+    const char *const *compile_flags;
+} SF_Toolchain;
+/* Trusted coherent shared workspace. All workers must be interchangeable.
+   Changing host names or slot counts does not change action identity. */
+typedef struct {
+    const char *host; /* NULL = local, otherwise OpenSSH host */
+    size_t slots;
+} SF_Worker;
+typedef struct {
+    const SF_Worker *workers;
+    size_t n;
+    const char *identity;         /* required, versions tools, environment and mounts */
+    const char *ssh, *ssh_config; /* optional executable and OpenSSH -F file */
+    const char *workspace;        /* optional absolute POSIX mount of this same workspace */
+} SF_Distributed;
+/* Authorize only when all current and future writes for this ticket have been
+   fenced externally. Called under the session lock. NULL inspects only. */
+typedef bool (*SF_ConfirmStopped)(void *user, const char *ticket);
+SF_Result sf_recover_remote(const char *state, SF_ConfirmStopped confirm, void *user);
+typedef struct {
+    const char *host;     /* NULL for local. Remote requires a shared POSIX workspace. */
+    const char *identity; /* remote environment equivalence is a caller contract */
+    const char *ssh;      /* single executable, optional */
+} SF_Exec;
+typedef struct {
+    SF_Discovery discovery;
+    SF_Toolchain toolchain;
+    SF_Publication publication;
+    SF_Exec execution;
+    bool always_run; /* Force execution, bypass reuse and shared publication. */
+} SF_Policy;
+typedef struct {
+    const char *output;
+    const char *const *inputs;
+    const char *const *argv;
+    SF_Policy policy;
+    const SF_Output *outputs;
+    size_t output_count;
+    const SF_Projection *projections; /* one per input, or NULL for all DEFAULT */
+    size_t projection_count;
+} SF_Task;
+typedef struct {
+    const char *state; /* private state directory, disjoint from all products and inputs */
+    const SF_Task *tasks;
+    size_t count;
+    const char *const *roots;       /* immutable search trees for lookup and stability */
+    const char *const *environment; /* NULL observes all. Omitted names must be irrelevant. */
+} SF_Config;
+typedef enum {
+    SF_BUILD,
+    SF_PLAN,
+    SF_REBUILD,
+    SF_VERIFY,
+    SF_CLEAN,
+    SF_GRAPH,
+    SF_IMPACT,
+    SF_CONSUMERS
+} SF_Mode;
+typedef enum {
+    SF_EV_PLAN,
+    SF_EV_START,
+    SF_EV_FINISH,
+    SF_EV_REUSE,
+    SF_EV_RESTORE,
+    SF_EV_ACCEPT,
+    SF_EV_COMMIT,
+    SF_EV_REMOVE,
+    SF_EV_ERROR,
+    SF_EV_PRODUCT,
+    SF_EV_INPUT,
+    SF_EV_DISCOVERED,
+    SF_EV_AFFECTED,
+    SF_EV_POSSIBLE,
+    SF_EV_WARNING,
+    SF_EV_DISPATCH,
+    SF_EV_TICKET,
+    SF_EV_EXPLAIN
+} SF_EventKind;
+/* Auxiliary evidence never authorizes reuse. Digest values are meaningful
+   only when the corresponding has_* flag is set. SIZE_MAX means no producer. */
+typedef enum {
+    SF_COORD_NONE,
+    SF_COORD_CONTEXT,
+    SF_COORD_ENVIRONMENT,
+    SF_COORD_DECLARATION,
+    SF_COORD_TOOLCHAIN,
+    SF_COORD_TOOL,
+    SF_COORD_EXECUTOR,
+    SF_COORD_ARGV,
+    SF_COORD_SEARCH,
+    SF_COORD_INPUT,
+    SF_COORD_DISCOVERY,
+    SF_COORD_OUTPUT,
+    SF_COORD_SCOPE,
+    SF_COORD_PRODUCER,
+    SF_COORD_ACTION
+} SF_Coordinate;
+const char *sf_coordinate(SF_Coordinate coordinate);
+typedef struct {
+    SF_Reason reason;
+    SF_Coordinate coordinate, root_coordinate;
+    size_t task, producer, root_task;
+    const char *path, *root_path;
+    SF_Projection projection;
+    bool has_old, has_new;
+    SF_Digest old_digest, new_digest;
+} SF_Explanation;
+typedef enum { SF_ORIGIN_UNKNOWN, SF_ORIGIN_LOCAL, SF_ORIGIN_SSH, SF_ORIGIN_SHARED } SF_Origin;
+typedef enum { SF_UNKNOWN, SF_FALSE, SF_TRUE } SF_Truth;
+/* One row per requested product, in dependency order. All pointers are
+   borrowed during the callback. Historical discovery is scoped to the task. */
+typedef struct {
+    size_t task, slot;
+    const SF_Task *declaration;
+    const char *path;
+    SF_Publication kind;
+    const SF_Evidence *historical, *observed;
+    const char *const *discovered;
+    size_t discovered_count;
+    SF_Truth action_equal, result_equal;
+    bool predicted_current, incidences_current;
+    SF_Origin origin; /* last accepted production or import */
+    const char *worker;
+    const SF_Explanation *explanation;
+    SF_Digest argv_digest, tool_digest;
+} SF_Provenance;
+typedef bool (*SF_ProvenanceVisitor)(void *user, const SF_Provenance *product);
+typedef enum {
+    SF_DIAG_NONE,
+    SF_DIAG_OPERATION,
+    SF_DIAG_DECLARATION,
+    SF_DIAG_OWNERSHIP,
+    SF_DIAG_ORDER,
+    SF_DIAG_CHECKPOINT,
+    SF_DIAG_PROCESS,
+    SF_DIAG_OBSERVATION,
+    SF_DIAG_DISCOVERY,
+    SF_DIAG_PUBLICATION,
+    SF_DIAG_CACHE,
+    SF_DIAG_ACCEPTANCE,
+    SF_DIAG_REMOTE,
+    SF_DIAG_CERTIFICATE,
+    SF_DIAG_CANCELLED
+} SF_Diagnostic;
+const char *sf_diagnostic(SF_Diagnostic diagnostic);
+typedef struct {
+    SF_EventKind kind;
+    size_t task;                /* SIZE_MAX outside a task */
+    const char *path, *message; /* borrowed during callback */
+    int code;
+    const SF_Explanation *explanation; /* SF_EV_EXPLAIN only */
+    SF_Diagnostic diagnostic;          /* category of SF_EV_ERROR */
+} SF_Event;
+typedef struct {
+    void (*emit)(void *user, const SF_Event *event);
+    void *user;
+} SF_Observer;
+/* Optional trusted shared filesystem. Supplying directory and scope asserts
+   location-independent recipes, equivalent SDK/ABI and stable implicit tools.
+   Never accept shared objects from untrusted writers. */
+typedef struct {
+    const char *directory; /* canonical absolute path outside the workspace */
+    const char *scope;     /* explicit project/toolchain/platform compatibility ID */
+    bool read_only;
+    bool group_access; /* POSIX only. Opt in on a fresh, trusted setgid cache root. */
+} SF_SharedCache;
+typedef struct {
+    SF_Mode mode;
+    size_t jobs; /* 0 uses pool capacity or local CPU count */
+    const char *const *targets;
+    const char *query; /* SF_IMPACT or SF_CONSUMERS */
+    bool cache, keep_going;
+    SF_Observer observer;
+    bool (*cancelled)(void *user);
+    void *user;
+    SF_SharedCache shared;
+    const SF_Distributed *distributed; /* exclusive with pinned SF_Exec.host */
+    bool explain;
+    SF_ProvenanceVisitor provenance; /* SF_PLAN only. False aborts the query. */
+    void *provenance_user;
+} SF_Request;
+typedef struct {
+    SF_Result result;
+    size_t started, reused, restored, failed, pending, commits;
+    /* restored includes shared_hits. A hit counts one task, even for multiple outputs. */
+    size_t shared_hits, shared_misses, shared_stores, shared_skipped;
+    size_t local_dispatches, remote_dispatches, remote_uncertain;
+} SF_Report;
+/* No mutable library globals. Concurrent sessions need disjoint workspaces,
+   outputs and state. Observer callbacks must not re-enter a session. */
+SF_Report sf_build(const SF_Config *config, SF_Request request);
+/* Full-graph reuse claims for a stable, trusted workspace. Check ignores
+   local history. SF_REUSED means valid, SF_PENDING means stale or incomplete.
+   The checksum detects corruption and does not authenticate the producer. */
+typedef struct SF_Certificate SF_Certificate;
+SF_Result sf_certify(const SF_Config *, SF_Request, SF_Certificate **out);
+SF_Result sf_check_certificate(const SF_Config *, SF_Request, const SF_Certificate *);
+bool sf_certificate_save(const SF_Certificate *, const char *path);
+bool sf_certificate_load(const char *path, SF_Certificate **out);
+void sf_certificate_free(SF_Certificate *);
+
+/* Native targets. Declare mutable source namespaces in roots,
+   include search paths in includes, and generated headers in unit.inputs.
+   NULL-terminated libraries are ordered file paths, including other targets. */
+typedef enum { SF_EXECUTABLE, SF_ARCHIVE, SF_SHARED_LIBRARY } SF_TargetKind;
+typedef struct {
+    const char *source, *object;
+    const char *const *flags, *const *inputs;
+} SF_Unit;
+typedef enum { SF_AR_AUTO, SF_AR_DETERMINISTIC, SF_AR_PORTABLE } SF_ArchiveMode;
+typedef struct {
+    SF_TargetKind kind;
+    const char *output;
+    const SF_Unit *units;
+    size_t unit_count;
+    const char *cc, *linker, *archiver;
+    const char *const *flags, *const *libraries, *const *link_flags;
+    SF_Toolchain toolchain;
+    SF_Exec execution;
+    SF_ArchiveMode archive_mode; /* SF_ARCHIVE only. D requires a compatible archiver. */
+} SF_NativeTarget;
+typedef struct {
+    const char *state;
+    const SF_NativeTarget *targets;
+    size_t count;
+    const char *const *roots, *const *includes, *const *environment;
+    const SF_Task *tasks; /* optional custom tasks in the same graph */
+    size_t task_count;
+} SF_Native;
+SF_Report sf_native_build(const SF_Native *project, SF_Request request);
+/* Inspect translated declarations before execution. All pointers into the
+   generated configuration expire when the visitor returns. */
+typedef SF_Result (*SF_ConfigVisitor)(const SF_Config *config, void *user);
+SF_Result sf_native_visit(const SF_Native *project, SF_ConfigVisitor visitor, void *user);
+
+/* C project adapter. GNU, MSVC and clang-cl drivers. All libraries affecting the link
+   belong in libraries, all extra include roots in includes. */
+typedef struct {
+    const char *sources, *output, *state, *cc;
+    const char *const *flags, *const *link_flags, *const *includes, *const *libraries;
+    const char *const *environment;
+    SF_Toolchain toolchain;
+    SF_Exec execution;
+} SF_Project;
+SF_Report sf_project(SF_Project project, SF_Request request);
+#ifdef SF_BUILD_CLI
+int sf_project_main(int argc, char **argv, SF_Project project);
+#endif

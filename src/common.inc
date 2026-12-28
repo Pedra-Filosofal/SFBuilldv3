@@ -1,0 +1,115 @@
+#define SFZ_MAX 1000000u
+static size_t sfz_len(const char *const *v) {
+    size_t n = 0;
+    while (v && v[n])
+        n++;
+    return n;
+}
+static bool sfz_nonempty(const char *s) {
+    return s && *s;
+}
+static bool sfz_overlap(const char *a, const char *b) {
+    return sfz_under(a, b) || sfz_under(b, a);
+}
+static bool sfz_path(const char *p) {
+    return sfz_relative(p) && sfz_depname(p) && strlen(p) <= 65536;
+}
+static void sfz_emit(const SF_Request *r, SF_EventKind k, size_t i, const char *p, const char *m,
+                     int code) {
+    if (r->observer.emit) {
+        const SF_Event e = {.kind = k, .task = i, .path = p, .message = m, .code = code};
+        r->observer.emit(r->observer.user, &e);
+    }
+}
+const char *sf_diagnostic(SF_Diagnostic diagnostic) {
+    static const char *const labels[] = {"none",      "operation",   "declaration", "ownership",
+                                         "order",     "checkpoint",  "process",     "observation",
+                                         "discovery", "publication", "cache",       "acceptance",
+                                         "remote",    "certificate", "cancelled"};
+    return (unsigned)diagnostic < sizeof labels / sizeof *labels ? labels[diagnostic] : "invalid";
+}
+static bool sfz_error(const SF_Request *r, SF_Diagnostic diagnostic, size_t i, const char *p,
+                      const char *m) {
+    if (r->observer.emit) {
+        const SF_Event e = {.kind = SF_EV_ERROR,
+                            .task = i,
+                            .path = p,
+                            .message = m,
+                            .code = -1,
+                            .diagnostic = diagnostic};
+        r->observer.emit(r->observer.user, &e);
+    }
+    return false;
+}
+static SF_Digest sfz_end(sf_priv_Hash *h) {
+    SF_Digest d;
+    sf_priv_hash_end(h, d.bytes);
+    return d;
+}
+static void sfz_digest(sf_priv_Hash *h, SF_Digest d) {
+    sf_priv_hash_add(h, d.bytes, sizeof d.bytes);
+}
+static char *sfz_join(sfz_Arena *a, const char *base, const char *leaf) {
+    return sfz_arena_string(a, sfz_arena_string(a, base, "/"), leaf);
+}
+/* Open-addressing table. Keys are borrowed. Index zero is a valid result. */
+typedef struct {
+    const char *key;
+    size_t value;
+} sfz_Entry;
+typedef struct {
+    sfz_Entry *v;
+    size_t n, cap;
+} sfz_Map;
+static size_t sfz_hashkey(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (; *s; s++)
+        h = (h ^ (unsigned char)*s) * 1099511628211ULL;
+    return (size_t)h;
+}
+static size_t sfz_slot(const sfz_Map *m, const char *key) {
+    size_t i = sfz_hashkey(key) & (m->cap - 1);
+    while (m->v[i].key && strcmp(key, m->v[i].key))
+        i = (i + 1) & (m->cap - 1);
+    return i;
+}
+static size_t sfz_lookup(const sfz_Map *m, const char *key) {
+    if (!m->cap)
+        return SIZE_MAX;
+    const sfz_Entry *e = m->v + sfz_slot(m, key);
+    return e->key ? e->value : SIZE_MAX;
+}
+static bool sfz_insert(sfz_Map *m, const char *key, size_t index) {
+    if (!m->cap || (m->n + 1) * 2 > m->cap) {
+        sfz_Entry *old = m->v;
+        size_t cap = m->cap;
+        m->cap = cap ? cap * 2 : 32;
+        m->v = sf_priv_zero(m->cap, sizeof *m->v);
+        for (size_t i = 0; i < cap; i++)
+            if (old[i].key)
+                m->v[sfz_slot(m, old[i].key)] = old[i];
+        free(old);
+    }
+    size_t i = sfz_slot(m, key);
+    if (m->v[i].key)
+        return false;
+    m->v[i] = (sfz_Entry){key, index};
+    m->n++;
+    return true;
+}
+static bool sfz_ancestor(const sfz_Map *m, const char *key) {
+    if (!strchr(key, '/'))
+        return false;
+    char *p = sfz_dup(key);
+    bool found = false;
+    for (char *q = p; *q; q++)
+        if (*q == '/') {
+            *q = 0;
+            found = sfz_lookup(m, p) != SIZE_MAX;
+            *q = '/';
+            if (found)
+                break;
+        }
+    free(p);
+    return found;
+}
