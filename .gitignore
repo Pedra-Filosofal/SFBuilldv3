@@ -1,0 +1,22 @@
+# Portable toolchains and local labs
+/toolchains/
+/.downloads/
+/.linux_lab/
+/.tmp*/
+
+# Build products and test state
+*.exe
+*.obj
+*.o
+*.a
+*.lib
+*.pdb
+*.olean
+*.pyc
+__pycache__/
+.sf-v3/
+/examples/*/build
+/examples/*/app
+/tests/**/work/
+*.log
+!/validation/*.log

@@ -271,6 +271,34 @@ O histórico `SF3H` versão 2 é indexado por caminho de saída. Um dicionário 
 
 ## Desenvolvimento e validação
 
+### Ambiente local no Windows
+
+Use Python 3.9+ e GCC/MinGW no `PATH`. A V3 usa cópias portáteis do Lean 4.37.1 (com Lake) e do CBMC 6.11.0 em `toolchains/`. Essa pasta fica fora do Git. Em um clone novo, copie as ferramentas da V2 uma vez, a partir da raiz da V3.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\setup-toolchains.ps1
+```
+
+Por padrão, o script procura `..\SFBuildv2\toolchains`. Para usar outra origem, passe `-Source 'D:\caminho\toolchains'`. Depois da cópia, os comandos abaixo funcionam sem a V2.
+
+```powershell
+# Versões e testes rápidos do Lean e CBMC
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\check-tools.ps1
+
+# Header, modelo Lean, CBMC e teste C do núcleo
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run-formal-suite.ps1
+
+# Inclui as etapas anteriores e os testes nativos do Windows
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run-full-suite.ps1
+```
+
+Os scripts ativam as ferramentas automaticamente. Para uso interativo, rode `. .\tools\env.ps1` no PowerShell com execução de scripts habilitada ou `call tools\env.cmd` no CMD. A ativação define `SFBUILDV3_ROOT`, `LEAN_HOME`, `CBMC_HOME` e prioriza os dois diretórios `bin` no `PATH` da sessão.
+
+- [Lean](tests/formal/Kernel.lean) prova as condições de reuso e aceitação em um modelo com uma lista de produtos. [CBMC](tests/cbmc/check_core.py) verifica o código de `src/core.inc` com dois produtos simbólicos, usando tipos mínimos e um modelo de `memcmp` para evitar os headers do MinGW. [O teste C](tests/v3/kernel.c) percorre 32.768 combinações no header distribuído.
+- A suíte completa usa diretórios temporários para testar a substituição de arquivos abertos no Win32 e o exemplo `hello` com GCC, incluindo reuso, `verify` e `clean`. Testa também clang-cl com `llvm-lib` e `lld-link`, e MSVC com `cl`, `lib` e `link`, quando disponíveis. Para MSVC, use um terminal de desenvolvimento x64.
+
+### Suíte POSIX
+
 ```sh
 python3 tools/amalgamate.py --check
 python3 tests/run.py --rounds 100 --scale

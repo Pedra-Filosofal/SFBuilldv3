@@ -36,11 +36,19 @@ int main(void) {
     FILE *reader = sf_priv_read_stream("record", &st);
     assert(reader);
     write_record("next", "updated");
-    Sleep(250);
     assert(sf_priv_replace("next", "record"));
+    FILE *updated = sf_priv_read_stream("record", &st);
+    assert(updated && st.st_size == 7 && fgetc(updated) == 'u' && !fclose(updated));
     assert(fgetc(reader) == 'o' && !fclose(reader));
+    assert(GetFileAttributesW(L"next") == INVALID_FILE_ATTRIBUTES);
+    /* A failed replacement must leave both files in place. */
+    write_record("next", "other");
+    assert(SetFileAttributesW(L"record", FILE_ATTRIBUTE_READONLY));
+    assert(!sf_priv_replace("next", "record"));
+    assert(SetFileAttributesW(L"record", FILE_ATTRIBUTE_NORMAL));
     reader = sf_priv_read_stream("record", &st);
-    assert(reader && st.st_size == 7 && fgetc(reader) == 'u' && !fclose(reader));
+    assert(reader && fgetc(reader) == 'u' && !fclose(reader));
+    assert(!remove("next"));
     assert(!remove("record"));
     sfz_Arena arena = {0};
     assert(!strcmp(sfz_variant(&arena, "bin/a.b.EXE", ".release"), "bin/a.b.release.EXE"));

@@ -1486,6 +1486,31 @@ static int sf_priv_mkdir(const char *p) {
     return sf_priv_path_call(p, _wmkdir);
 }
 
+/* MoveFileExW can reject a destination still open with FILE_SHARE_DELETE.
+   Windows 10 supports atomic replacement while existing readers keep the old
+   file. Use the ABI values because Vista-targeted SDK headers omit these names. */
+static bool sf_priv_replace_open(const wchar_t *from, const wchar_t *to) {
+    const FILE_INFO_BY_HANDLE_CLASS rename_ex = (FILE_INFO_BY_HANDLE_CLASS)22; /* FileRenameInfoEx */
+    const DWORD flags = 1 | 2; /* FILE_RENAME_FLAG_REPLACE_IF_EXISTS | POSIX_SEMANTICS */
+    size_t n = wcslen(to);
+    if (n > 32767)
+        return false;
+    HANDLE file = CreateFileW(from, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD bytes = (DWORD)(n * sizeof *to);
+    DWORD size = (DWORD)sizeof(FILE_RENAME_INFO) + bytes;
+    FILE_RENAME_INFO *info = sf_priv_zero(1, size);
+    /* Flags occupies the first DWORD in the extended FILE_RENAME_INFO. */
+    memcpy(info, &flags, sizeof flags);
+    info->FileNameLength = bytes;
+    memcpy(info->FileName, to, bytes + sizeof *to);
+    bool ok = SetFileInformationByHandle(file, rename_ex, info, size) != 0;
+    free(info);
+    CloseHandle(file);
+    return ok;
+}
 static bool sf_priv_win_move(const char *a, const char *b, DWORD flags) {
     sf_priv_Wide x, y;
     bool have_x = sf_priv_wide(&x, a);
@@ -1496,8 +1521,13 @@ static bool sf_priv_win_move(const char *a, const char *b, DWORD flags) {
             if ((ok = MoveFileExW(x.value, y.value, flags) != 0))
                 break;
             DWORD error = GetLastError();
-            if (attempt == 4 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED))
+            if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)
                 break;
+            if (attempt == 4) {
+                if (flags & MOVEFILE_REPLACE_EXISTING)
+                    ok = sf_priv_replace_open(x.value, y.value);
+                break;
+            }
             Sleep(25);
         }
     sf_priv_wide_free(&x);
