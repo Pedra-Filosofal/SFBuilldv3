@@ -15,7 +15,7 @@ A opção `scale` adiciona 1.500 tarefas com 1.024 dependências cada ao job de 
 | Ubuntu 24.04 x64 com GCC | Núcleo, suíte completa, 20 rodadas do oráculo incremental e cobertura por módulo com gcov |
 | Ubuntu 24.04 x64 com Clang | Núcleo e suíte com ASan, detecção de vazamentos, UBSan e 12 rodadas do oráculo |
 | Ubuntu 24.04 ARM64 com GCC | Núcleo, suíte nativa e 12 rodadas do oráculo |
-| Ubuntu 24.04 x64 com Lean e CBMC | [Contratos e equivalência Lean/C](tests/formal/README.md), verificação simbólica do núcleo com dois produtos e teste C independente. O resumo mostra os casos por família |
+| Ubuntu 24.04 x64 com Lean e CBMC | [Contratos e equivalência Lean/C](tests/formal/README.md), builds em diretórios independentes, verificação simbólica do núcleo, distribuição e campos binários, além do teste C independente. O resumo mostra os limites e os casos por família |
 | macOS 15 ARM64 com Apple Clang | Núcleo, API, pool com transporte simulado, recuperação e certificados |
 | Windows Server 2025 x64 com MSVC | Núcleo, Win32, compilação, biblioteca estática, link, reuso e limpeza com `cl`, `lib` e `link` |
 | Windows Server 2025 x64 com clang-cl | Mesmos testes com `clang-cl`, `llvm-lib` e `lld-link` |

@@ -21,7 +21,7 @@ def compile_test(work, source):
     return exe
 
 
-def symbolic_kernel(work, vectors):
+def symbolic_checks(work, vectors):
     # See factor_two. Only 64 decisions, 64 single-output failures and
     # eight global gate values are needed for arbitrary two-output digests.
     good = 15
@@ -46,7 +46,7 @@ def equivalence(work):
     formal = root / "tests/formal"
     env = dict(os.environ, LEAN_PATH=str(work))
     lean = ["lean", "-DwarningAsError=true"]
-    for module in ("Kernel", "Laws"):
+    for module in ("Kernel", "Laws", "Composition"):
         sp.run([*lean, "-o", work / (module + ".olean"), module + ".lean"],
                env=env, cwd=formal, check=True)
     proc = sp.run([*lean, "--run", "Vectors.lean"], env=env, cwd=formal,
@@ -63,7 +63,8 @@ def equivalence(work):
     counts = Counter(family for family, _ in expected)
     required = dict(kernel=32768, graph=4096, plan=512, projection=512, worker=392,
                     publication=32, cache=512, scope=9, history=64, claim=128,
-                    diagnosis=25, clean=9, session=32, release=16, host=256)
+                    diagnosis=25, clean=9, session=32, release=16, host=256,
+                    group=625, impact=8192, native=864, trace=24, wire=300)
     if counts != required:
         sys.exit(f"Unexpected Lean domains: {counts}")
     for family, count in required.items():
@@ -90,11 +91,17 @@ def equivalence(work):
     if errors:
         sys.exit(f"{len(errors)} mismatches\n" + "\n".join(errors[:20]))
     print(f"Lean/C: {len(expected)} vectors OK {dict(counts)}", flush=True)
-    symbolic_kernel(work, expected)
+    symbolic_checks(work, expected)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as summary:
             print("## Equivalência Lean/C", file=summary)
-            print(f"\n{len(expected)} casos sem divergência. CBMC aprovou o núcleo com duas saídas.", file=summary)
+            print("\n🟢 Lean verificou as leis de Kernel, Laws e Composition.", file=summary)
+            print("\n🔵 CBMC verificou o núcleo com duas saídas, a seleção entre três workers "
+                  "com até quatro slots e um campo de 32 bits em buffer.", file=summary)
+            print(f"\n🟡 Lean e C concordaram em {len(expected)} casos de {len(counts)} famílias.",
+                  file=summary)
+            print("\n⚪ A prova geral de equivalência do motor C continua aberta. "
+                  "Consulte os limites por propriedade em tests/formal/README.md.", file=summary)
             print("\n| Família | Casos |\n|---|---:|", file=summary)
             for name, count in counts.items():
                 print(f"| {name} | {count} |", file=summary)

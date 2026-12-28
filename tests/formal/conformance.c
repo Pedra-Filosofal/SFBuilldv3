@@ -228,12 +228,18 @@ static unsigned scope(unsigned n) {
     return sfz_scope_matches(&prior, label(n / 3));
 }
 
-static unsigned diagnosis(unsigned n) {
+static unsigned diagnosis(unsigned n, unsigned count) {
     Fixture f = {0};
-    assert(prepare(&f, &pair_task, 1, NULL));
+    const SF_Output outputs[] = {{"z", SF_FILE}, {"a", SF_FILE}, {"m", SF_FILE}, {"k", SF_FILE}};
+    const char *args[] = {"tool", "{out}", "{out:1}", "{out:2}", "{out:3}", NULL};
+    assert(count == 2 || count == 4);
+    args[count + 1] = NULL;
+    SF_Task task = {.outputs = outputs, .output_count = count, .argv = args};
+    assert(prepare(&f, &task, 1, NULL));
     f.request.explain = true;
-    for (unsigned j = 0; j < 2; j++) {
-        unsigned kind = j ? n / 5 : n % 5;
+    for (unsigned j = 0; j < count; j++) {
+        unsigned kind = n % 5;
+        n /= 5;
         if (kind == 1)
             continue;
         sfz_Record *r = remember(&f, j);
@@ -485,7 +491,17 @@ static unsigned session(unsigned n, const char *self) {
            16 * consume("z") + 64 * consume("a");
 }
 
+#include "composition.inc"
+
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "parity")) {
+        put(argv[3], 2 - read_byte(argv[2]) % 2);
+        return 0;
+    }
+    if (argc == 5 && !strcmp(argv[1], "join")) {
+        put(argv[4], read_byte(argv[2]) == read_byte(argv[3]) ? 1 : 2);
+        return 0;
+    }
     if (argc == 4 && !strcmp(argv[1], "generate")) {
         FILE *f = fopen("input", "rb");
         assert(f);
@@ -525,7 +541,17 @@ int main(int argc, char **argv) {
         else if (!strcmp(family, "claim"))
             v = claim(n);
         else if (!strcmp(family, "diagnosis"))
-            v = diagnosis(n);
+            v = diagnosis(n, 2);
+        else if (!strcmp(family, "group"))
+            v = diagnosis(n, 4);
+        else if (!strcmp(family, "impact"))
+            v = impact_case(n);
+        else if (!strcmp(family, "native"))
+            v = native_case(n);
+        else if (!strcmp(family, "trace"))
+            v = trace_case(n, argv[0]);
+        else if (!strcmp(family, "wire"))
+            v = wire_case(n);
         else if (!strcmp(family, "clean"))
             v = clean(n);
         else if (!strcmp(family, "session"))

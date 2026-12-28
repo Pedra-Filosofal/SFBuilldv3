@@ -1,4 +1,4 @@
-import Laws
+import Composition
 open SFBuild
 
 -- Each case is indexed by an integer. The independent C runner sees only
@@ -82,6 +82,50 @@ def diagnosisCase (n : Nat) :=
   let d := explain (n % 5) (n / 5)
   d.1 + (if repair d.1 then 8*d.2 else 0)
 
+def groupCase (n : Nat) :=
+  let xs := (List.range 4).map fun i => n / 5^i % 5
+  let why := group xs
+  why + (if repair why then 8 * xs.idxOf why else 0)
+
+def impactCase (n : Nat) :=
+  let paths := reach nodes (fun i j => i < j && bit n (i+j-1)) 2
+  let evidence := fun i j =>
+    if !(wanted paths (n / 1024) i) || !(i == j || (bit n 9 && paths j i)) then Level.absent
+    else if bit n (3+j) then .definite
+    else if bit n (6+j) then .possible else .absent
+  nodes.foldr (fun i k =>
+    let v := match level (nodes.map (evidence i)) with
+      | .absent => 0
+      | .possible => 1
+      | .definite => 2
+    v + 4*k) 0
+
+def nativeCase (n : Nat) :=
+  let driver := n % 3
+  let kind := n / 3 % 3
+  let ar := n / 9 % 3
+  let f := bit (n / 27)
+  if !validTarget driver kind ar (f 0) then 0 else
+    let units := if f 1 then [(0,2),(1,1)] else [(0,1),(1,2)]
+    let order := linkInputs units (if f 0 then [3,4] else [])
+    bits [true, f 2 || f 4, f 3 || f 4, driver == 1, kind == 0, ar == 1] +
+      64 * order.foldr (fun i k => i + 8*k) 0
+
+-- Two producers and one consumer. Input 3 yields the same byte as 1.
+-- A missing but recoverable product changes work, not the visible result.
+def traceCase (n : Nat) :=
+  let x := 1 + n % 3
+  let y := 1 + n / 3 % 2
+  let initial : State := fun i => if i == 3 then x else if i == 4 then y else 0
+  let out := schedule.foldl incremental initial
+  let starts := (x != 1).toNat + (y != 1).toNat + (consumer.key out != (1,1)).toNat
+  out 0 + 4*out 1 + 16*out 2 + 64*starts + 256*(x == 1 && bit (n/6) 0).toNat
+
+def wireCase (n : Nat) :=
+  let v := #[0,1,255,256,65535,65536,999999,1000000,1000001,16777216,2147483648,4294967295][n%12]!
+  if n / 60 < 4 then 19
+  else unpack (octet v 0) (octet v 1) (octet v 2) (octet v 3)
+
 def cleanCase (n : Nat) :=
   let xs := [n % 3, n / 3]
   (clean xs).foldr (fun v k => v + 4*k) 0 + (if xs.contains 2 then 16 else 0)
@@ -125,3 +169,8 @@ def main : IO Unit := do
   emit "session" 32 sessionCase
   emit "release" 16 releaseCase
   emit "host" 256 hostCase
+  emit "group" 625 groupCase
+  emit "impact" 8192 impactCase
+  emit "native" 864 nativeCase
+  emit "trace" 24 traceCase
+  emit "wire" 300 wireCase

@@ -275,7 +275,7 @@ O [GitHub Actions](GUIA-ACTIONS.md) testa a V3 em Linux, Windows e macOS a cada 
 
 ### Contratos formais e equivalência
 
-A [matriz de equivalência](tests/formal/README.md) relaciona as leis em Lean, as funções C e os limites de cada verificação. Das 13 responsabilidades da tabela de arquitetura, 12 têm pelo menos um contrato demonstrado no modelo e comparado à implementação. A suíte compara 39.363 casos em 15 famílias. Para o núcleo com duas saídas, o CBMC verifica simbolicamente os resultados e motivos contra tabelas geradas pelo Lean. A matriz registra também os comportamentos que permanecem em aberto.
+A [matriz de equivalência](tests/formal/README.md) separa provas sobre o modelo, verificação simbólica do C, comparações finitas e obrigações abertas. O Lean demonstra quando reuso e execução limpa produzem o mesmo estado para uma sequência finita de tarefas. A suíte compara 49.368 casos em 20 famílias, incluindo builds incrementais, limpos e restaurados em diretórios independentes. O CBMC verifica o núcleo com duas saídas, a escolha entre três workers e a codificação de campos de 32 bits em buffer.
 
 ### Ambiente local no Windows
 
@@ -300,7 +300,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run-full-suite.ps1
 
 Os scripts ativam as ferramentas automaticamente. Para uso interativo, rode `. .\tools\env.ps1` no PowerShell com execução de scripts habilitada ou `call tools\env.cmd` no CMD. A ativação define `SFBUILDV3_ROOT`, `LEAN_HOME`, `CBMC_HOME` e prioriza os dois diretórios `bin` no `PATH` da sessão.
 
-- A suíte formal compila [Kernel.lean](tests/formal/Kernel.lean) e [Laws.lean](tests/formal/Laws.lean), compara os casos com o [header distribuído](dist/sf_build_v3.h) e executa o [CBMC](tests/cbmc/check_core.py). O [teste C independente](tests/v3/kernel.c) percorre as 32.768 combinações do núcleo.
+- A suíte formal compila [Kernel.lean](tests/formal/Kernel.lean), [Laws.lean](tests/formal/Laws.lean) e [Composition.lean](tests/formal/Composition.lean), compara os casos com o [header distribuído](dist/sf_build_v3.h) e executa o [CBMC](tests/cbmc/check_core.py). O [teste C independente](tests/v3/kernel.c) percorre as 32.768 combinações do núcleo.
 - A suíte completa usa diretórios temporários para testar a substituição de arquivos abertos no Win32 e o exemplo `hello` com GCC, incluindo reuso, `verify` e `clean`. Testa também clang-cl com `llvm-lib` e `lld-link`, e MSVC com `cl`, `lib` e `link`, quando disponíveis. Para MSVC, use um terminal de desenvolvimento x64.
 
 ### Suíte POSIX
