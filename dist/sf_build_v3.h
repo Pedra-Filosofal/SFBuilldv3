@@ -3171,7 +3171,7 @@ static bool sfz_recipe(const SF_Task *t, size_t count) {
         if ((unsigned)t->projections[j] > SF_EXISTS)
             return false;
     const SF_Exec *x = &t->policy.execution;
-    if (x->host && (t->argv[0][0] == '-' || !sfz_nonempty(x->host) || !sfz_nonempty(x->identity)))
+    if (x->host && (t->argv[0][0] == '-' || !sfz_host(x->host) || !sfz_nonempty(x->identity)))
         return false;
     if (x->ssh && (!x->host || !*x->ssh))
         return false;
@@ -5462,10 +5462,14 @@ static bool sfz_prepare_row(const SF_Context *ctx, const SF_ObsEpoch *e, SF_Exec
         SF_FpDiag d = sf_decide(&r->evidence, old ? &old->evidence : NULL);
         if (d.result == SF_REUSED)
             continue;
-        *why = d;
-        /* A cache repair requires compatible history for every sibling. */
-        if (d.reason != SF_MISSING && d.reason != SF_PRODUCT_CHANGED)
+        /* Explain the first damaged sibling. A later incompatible history
+           still vetoes repair of the whole group. */
+        if (d.reason != SF_MISSING && d.reason != SF_PRODUCT_CHANGED) {
+            *why = d;
             break;
+        }
+        if (why->result == SF_REUSED)
+            *why = d;
     }
     if (t->policy.always_run)
         *why = (SF_FpDiag){SF_PENDING, SF_FORCED};

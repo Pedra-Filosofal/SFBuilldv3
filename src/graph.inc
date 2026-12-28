@@ -109,7 +109,7 @@ static bool sfz_recipe(const SF_Task *t, size_t count) {
         if ((unsigned)t->projections[j] > SF_EXISTS)
             return false;
     const SF_Exec *x = &t->policy.execution;
-    if (x->host && (t->argv[0][0] == '-' || !sfz_nonempty(x->host) || !sfz_nonempty(x->identity)))
+    if (x->host && (t->argv[0][0] == '-' || !sfz_host(x->host) || !sfz_nonempty(x->identity)))
         return false;
     if (x->ssh && (!x->host || !*x->ssh))
         return false;

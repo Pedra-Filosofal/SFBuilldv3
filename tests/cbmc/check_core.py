@@ -1,6 +1,7 @@
 """Check V3's actual pure core without including the MinGW system headers."""
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 here = Path(__file__).resolve().parent
@@ -22,6 +23,11 @@ int memcmp(const void *x, const void *y, size_t n) {
 }
 """
 body = (here / "core_harness.c").read_text(encoding="utf8")
+if len(sys.argv) == 2:
+    # Generated from the proved two-output factorization in Laws.lean.
+    prefix += "#define LEAN_ORACLE 1\n" + Path(sys.argv[1]).read_text(encoding="ascii")
+elif len(sys.argv) != 1:
+    raise SystemExit("usage: check_core.py [lean_table.h]")
 with tempfile.TemporaryDirectory(prefix="sf3-cbmc-") as tmp:
     unit = Path(tmp) / "core.c"
     unit.write_text(prefix + types + core.replace("#include <string.h>", "") + body,

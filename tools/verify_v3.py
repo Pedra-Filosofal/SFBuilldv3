@@ -1,5 +1,6 @@
-"""Check the V3 kernel and optionally run the native Windows regression tests."""
+"""Check V3 against its Lean specification and optionally run the Windows suite."""
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,85 @@ def compile_test(work, source):
     sp.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", root / "dist",
             root / source, "-o", exe], cwd=directory, check=True)
     return exe
+
+
+def symbolic_kernel(work, vectors):
+    # See factor_two. Only 64 decisions, 64 single-output failures and
+    # eight global gate values are needed for arbitrary two-output digests.
+    good = 15
+
+    def kernel(x, y, gate):
+        return vectors["kernel", x + (y << 6) + (gate << 12)]
+
+    tables = {
+        "decision": [kernel(i, good, 3) % 64 for i in range(64)],
+        "failure": [kernel(i, good, 3) >> 8 for i in range(64)],
+        "gate": [kernel(good, good, i) >> 8 for i in range(8)],
+    }
+    table = work / "lean_table.h"
+    table.write_text("".join(
+        f"static const unsigned char lean_{name}[] = {{{','.join(map(str, values))}}};\n"
+        for name, values in tables.items()), encoding="ascii")
+    sp.run([sys.executable, root / "tests/cbmc/check_core.py", table], check=True, timeout=240)
+
+
+def equivalence(work):
+    """Build the Lean oracle outside the source tree and compare every observation."""
+    formal = root / "tests/formal"
+    env = dict(os.environ, LEAN_PATH=str(work))
+    lean = ["lean", "-DwarningAsError=true"]
+    for module in ("Kernel", "Laws"):
+        sp.run([*lean, "-o", work / (module + ".olean"), module + ".lean"],
+               env=env, cwd=formal, check=True)
+    proc = sp.run([*lean, "--run", "Vectors.lean"], env=env, cwd=formal,
+                  stdout=sp.PIPE, encoding="utf8", timeout=180)
+    if proc.returncode:
+        sys.exit(proc.stdout)
+    expected = {}
+    for line in proc.stdout.splitlines():
+        family, number, answer = line.split()
+        key = family, int(number)
+        if key in expected:
+            sys.exit(f"Duplicate Lean vector: {key}")
+        expected[key] = int(answer)
+    counts = Counter(family for family, _ in expected)
+    required = dict(kernel=32768, graph=4096, plan=512, projection=512, worker=392,
+                    publication=32, cache=512, scope=9, history=64, claim=128,
+                    diagnosis=25, clean=9, session=32, release=16, host=256)
+    if counts != required:
+        sys.exit(f"Unexpected Lean domains: {counts}")
+    for family, count in required.items():
+        if family == "worker":
+            # Two rotations, 1..4 slots per worker and only attainable loads.
+            ids = (a - 1 + 4*(b - 1) + 16*x + 80*y + rotation
+                   for a in range(1, 5) for b in range(1, 5) for x in range(a + 1)
+                   for y in range(b + 1) for rotation in (0, 512))
+        else:
+            ids = range(count)
+        for n in ids:
+            if (family, n) not in expected:
+                sys.exit(f"Missing Lean vector: {family} {n}")
+    exe = compile_test(work, "tests/formal/conformance.c")
+    queries = "".join(f"{family} {n}\n" for family, n in expected)
+    actual = sp.run([exe, "--disposable"], cwd=exe.parent, input=queries, stdout=sp.PIPE,
+                    encoding="ascii", check=True, timeout=240).stdout.splitlines()
+    if len(actual) != len(expected):
+        sys.exit(f"C emitted {len(actual)} rows, expected {len(expected)}")
+    errors = []
+    for ((family, n), answer), line in zip(expected.items(), actual):
+        if line != f"{family} {n} {answer}":
+            errors.append(f"Lean: {family} {n} {answer} | C: {line}")
+    if errors:
+        sys.exit(f"{len(errors)} mismatches\n" + "\n".join(errors[:20]))
+    print(f"Lean/C: {len(expected)} vectors OK {dict(counts)}", flush=True)
+    symbolic_kernel(work, expected)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as summary:
+            print("## Equivalência Lean/C", file=summary)
+            print(f"\n{len(expected)} casos sem divergência. CBMC aprovou o núcleo com duas saídas.", file=summary)
+            print("\n| Família | Casos |\n|---|---:|", file=summary)
+            for name, count in counts.items():
+                print(f"| {name} | {count} |", file=summary)
 
 
 def windows_tests(work):
@@ -56,10 +136,9 @@ def main():
     parser.add_argument("--windows", action="store_true")
     args = parser.parse_args()
     sp.run([sys.executable, root / "tools/amalgamate.py", "--check"], check=True)
-    sp.run(["lean", root / "tests/formal/Kernel.lean"], check=True)
-    sp.run([sys.executable, root / "tests/cbmc/check_core.py"], check=True)
     with tempfile.TemporaryDirectory(prefix="sf3-") as tmp:
         work = Path(tmp)
+        equivalence(work)
         exe = compile_test(work, "tests/v3/kernel.c")
         sp.run([exe], cwd=exe.parent, check=True)
         print("Formal suite OK", flush=True)

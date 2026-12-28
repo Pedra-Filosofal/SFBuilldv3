@@ -1,0 +1,127 @@
+import Laws
+open SFBuild
+
+-- Each case is indexed by an integer. The independent C runner sees only
+-- (family, index), never the expected result. Fields use little-endian digits.
+def bit (n i : Nat) := n.testBit i
+def bits (v : List Bool) := v.foldr (fun b n => b.toNat + 2*n) 0
+def nodes := [0, 1, 2]
+def target (t i : Nat) := t == 0 || bit t i
+def wanted (paths : Edge) (t i : Nat) :=
+  target t i || nodes.any fun j => target t j && paths i j
+
+def pair (n : Nat) : Output :=
+  (⟨bit n 0, bit n 1, (bit n 4).toNat, (bit n 5).toNat⟩,
+   ⟨bit n 2, bit n 3, 0, 0⟩)
+
+def kernelCase (n : Nat) :=
+  let p := pair n
+  let result := match decideReuse p.1 p.2 with
+    | .error => 0
+    | .reused => 1
+    | .pending => 3
+  let why := admission (bit n 12) (bit n 13) (!(bit n 14)) [p, pair (n / 64)]
+  result + 4*reason p + 64*((if why == 0 then 2 else 0) + 4*why)
+
+def graphCase (n : Nat) :=
+  let paths := reach nodes (fun i j => bit n (3*i+j)) 2
+  if nodes.any (fun i => paths i i) then 0
+  else bits (nodes.map (wanted paths (n / 512)))
+
+def planCase (n : Nat) :=
+  let paths := reach nodes (fun i j => i < j && bit n (i+j-1)) 2
+  let dirty := bit (n / 64)
+  let pending := influenced nodes paths dirty
+  let status := fun i =>
+    if !(wanted paths (n / 8 % 8) i) then 15
+    else if nodes.any (fun j => paths j i && dirty j) then 6
+    else if pending i then 3 else 0
+  (nodes.map status).foldr (fun v k => v + 16*k) 0
+
+def projectionCase (n : Nat) :=
+  let kind := n % 4
+  let gen := bit n 2
+  let cmp := bit n 3
+  let v : Input := ⟨bit n 4, (bit n 6).toNat, (bit n 7).toNat, (bit n 8).toNat⟩
+  let observe := fun mode =>
+    if !gen && !(bit n 5) && kind < 2 then none else project kind gen mode v
+  let same := fun mode => observe mode == project kind gen mode ⟨true,0,0,0⟩
+  bits [!gen || v.present, (observe cmp).isSome, same cmp, (observe false).isSome, same false]
+
+def workerCase (n : Nat) :=
+  let a := 1 + n % 4
+  let b := 1 + n / 4 % 4
+  let x := n % 512 / 16 % 5
+  let y := n % 512 / 80
+  if x > a || y > b then 0
+  else if bit n 9 then
+    let reversed := pick b a y x
+    if reversed == 0 then 0 else 3 - reversed
+  else pick a b x y
+
+def publicationCase (n : Nat) :=
+  let slot := fun i => settle (if bit n i then some 1 else none)
+    (if bit n (i+2) then some 2 else none) (bit n 4)
+  (slot 0).getD 0 + 4*(slot 1).getD 0
+
+def cacheCase (n : Nat) :=
+  let ok := portable (bit n 0) (bit n 1) (bit n 2) (bit n 3)
+  let r := receipt (bit n 4) (bit n 5) (bit n 6) ok (bit n 7) (bit n 8)
+  bits [ok, r.1, r.2]
+
+def historyCase (n : Nat) :=
+  let old := fun i => if bit n i then some 1 else none
+  let delta := fun i => if bit n (i+3) then some 2 else none
+  nodes.foldr (fun i k => (merge old delta i).getD 0 + 4*k) 0
+
+def claimCase (n : Nat) :=
+  (claims (bit n 0) (bit n 1) (bit n 2)
+    [(bit n 3, bit n 5), (bit n 4, bit n 6)]).toNat
+
+def diagnosisCase (n : Nat) :=
+  let d := explain (n % 5) (n / 5)
+  d.1 + (if repair d.1 then 8*d.2 else 0)
+
+def cleanCase (n : Nat) :=
+  let xs := [n % 3, n / 3]
+  (clean xs).foldr (fun v k => v + 4*k) 0 + (if xs.contains 2 then 16 else 0)
+
+def sessionCase (n : Nat) :=
+  let member := fun i => (⟨true,true,(bit n 0).toNat,(bit n i).toNat⟩,good.2)
+  let accepted := accept true true true [member 1, member 2]
+  let saved := commit accepted (bit n 3) (bit n 4)
+  let value := (settle (some 1) (some 2) saved).getD 0
+  bits [accepted, saved, saved, !saved] + 16*value + 64*value
+
+def releaseCase (n : Nat) :=
+  let keep := retainStage (bit n 0) (bit n 1)
+  bits [!(bit n 0 && bit n 1), keep (bit n 2), keep (bit n 3), bit n 1]
+
+def hostCase (n : Nat) :=
+  let token := fun i => #["","a","-"," ","9","@","/",":"][i % 8]!
+  let host := token n ++ token (n / 8)
+  bits [validHost host, pinned host (bit n 6) (bit n 7)]
+
+def emit (name : String) (size : Nat) (value : Nat → Nat) : IO Unit := do
+  for n in [:size] do
+    IO.println s!"{name} {n} {value n}"
+
+def main : IO Unit := do
+  emit "kernel" 32768 kernelCase
+  emit "graph" 4096 graphCase
+  emit "plan" 512 planCase
+  emit "projection" 512 projectionCase
+  for offset in [0,512] do
+    for n in [:400] do
+      if n / 16 % 5 ≤ 1 + n % 4 && n / 80 ≤ 1 + n / 4 % 4 then
+        IO.println s!"worker {n+offset} {workerCase (n+offset)}"
+  emit "publication" 32 publicationCase
+  emit "cache" 512 cacheCase
+  emit "scope" 9 (fun n => (compatible (n % 3) (n / 3)).toNat)
+  emit "history" 64 historyCase
+  emit "claim" 128 claimCase
+  emit "diagnosis" 25 diagnosisCase
+  emit "clean" 9 cleanCase
+  emit "session" 32 sessionCase
+  emit "release" 16 releaseCase
+  emit "host" 256 hostCase

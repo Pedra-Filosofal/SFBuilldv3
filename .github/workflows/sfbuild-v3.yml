@@ -103,7 +103,7 @@ jobs:
           echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
           echo "$RUNNER_TEMP/cbmc/usr/bin" >> "$GITHUB_PATH"
           echo "LD_LIBRARY_PATH=$RUNNER_TEMP/cbmc/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-      - name: Provas Lean, verificação limitada em C e teste do núcleo
+      - name: Provas Lean, equivalência com C e verificação simbólica com CBMC
         run: |
           lean --version
           cbmc --version
