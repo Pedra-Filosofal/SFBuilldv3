@@ -112,7 +112,7 @@ Com `--json`, os eventos incluem `total`. Os eventos `plan`, `start`, `reuse` e 
 
 ## Benchmarks
 
-Use `python bench/run.py masks` para avaliar as 32 combinações de otimizações e gerar os perfis locais `balanced`, `memory` e `velocity`. Para comparar o SFBuild com Ninja, GNU Make e CMake com os dois geradores, rode `python bench/run.py compare --extra`. O [guia de benchmarks](bench/README.md) descreve os cenários, oráculos e limites das medições.
+O motor usa `balanced` (7,3) por padrão. A referência fixa é `baseline` (0,0). Use `python bench/run.py masks` para avaliar as 32 combinações e gerar perfis locais. Para comparar o SFBuild com Ninja, GNU Make e CMake com os dois geradores, rode `python bench/run.py compare --extra`. O [guia de benchmarks](bench/README.md) descreve os perfis, cenários, oráculos e limites das medições.
 
 ## Desenvolvimento
 

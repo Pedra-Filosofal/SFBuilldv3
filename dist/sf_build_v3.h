@@ -397,11 +397,34 @@ char *sf_executable_path(const char *fallback_name);
 /* ---------------- options ---------------- */
 /* Compile-time implementation choices. No bit relaxes observation,
    acceptance, diagnostics or the on-disk format. Zero is the reference. */
+/* Fixed presets from a qualified sweep. Local tuning never edits them. */
+#define SF_BUILD_OPT_BASELINE 1
+#define SF_BUILD_OPT_BALANCED 2
+#define SF_BUILD_OPT_MEMORY 3
+#define SF_BUILD_OPT_VELOCITY 4
+#ifndef SF_BUILD_OPT_PROFILE
+#define SF_BUILD_OPT_PROFILE SF_BUILD_OPT_BALANCED
+#endif
+#if SF_BUILD_OPT_PROFILE == SF_BUILD_OPT_BASELINE
+#define SFZ_PROFILE_SEARCH 0
+#define SFZ_PROFILE_REDUCTION 0
+#elif SF_BUILD_OPT_PROFILE == SF_BUILD_OPT_BALANCED
+#define SFZ_PROFILE_SEARCH 7
+#define SFZ_PROFILE_REDUCTION 3
+#elif SF_BUILD_OPT_PROFILE == SF_BUILD_OPT_MEMORY
+#define SFZ_PROFILE_SEARCH 6
+#define SFZ_PROFILE_REDUCTION 3
+#elif SF_BUILD_OPT_PROFILE == SF_BUILD_OPT_VELOCITY
+#define SFZ_PROFILE_SEARCH 0
+#define SFZ_PROFILE_REDUCTION 1
+#else
+#error "Invalid SF_BUILD_OPT_PROFILE"
+#endif
 #ifndef SF_BUILD_SEARCH_MASK
-#define SF_BUILD_SEARCH_MASK 0
+#define SF_BUILD_SEARCH_MASK SFZ_PROFILE_SEARCH
 #endif
 #ifndef SF_BUILD_REDUCTION_MASK
-#define SF_BUILD_REDUCTION_MASK 0
+#define SF_BUILD_REDUCTION_MASK SFZ_PROFILE_REDUCTION
 #endif
 #if SF_BUILD_SEARCH_MASK < 0 || SF_BUILD_SEARCH_MASK > 7
 #error "SF_BUILD_SEARCH_MASK must be in 0..7"

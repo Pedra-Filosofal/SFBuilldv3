@@ -13,7 +13,16 @@ python bench/run.py compare --profiles bench-results/masks.json --tools sf sf-fa
 
 ## Máscaras
 
-A combinação de referência (0,0) é o padrão da biblioteca. Todos os bits preservam as leituras de conteúdo, a política de E1 do modo escolhido, os dados de diagnóstico e o formato de persistência.
+O motor usa **balanced (7,3)** por padrão. A combinação **baseline (0,0)** é a referência fixa do oráculo e das pontuações. Os perfis são escolhas de compilação do motor. Não alteram o perfil de compilação do projeto, as leituras de conteúdo, a política de E1 do modo escolhido, os diagnósticos ou o formato de persistência.
+
+| Perfil do motor | `SF_BUILD_OPT_PROFILE` | Busca | Redução |
+|---|---|---:|---:|
+| balanced (padrão) | `SF_BUILD_OPT_BALANCED` | 7 | 3 |
+| baseline | `SF_BUILD_OPT_BASELINE` | 0 | 0 |
+| memory | `SF_BUILD_OPT_MEMORY` | 6 | 3 |
+| velocity | `SF_BUILD_OPT_VELOCITY` | 0 | 1 |
+
+Para usar a referência, compile a implementação com `-DSF_BUILD_OPT_PROFILE=SF_BUILD_OPT_BASELINE`. Uma máscara definida explicitamente substitui o valor correspondente do perfil. Os valores acima foram selecionados em uma varredura de 128 tarefas no Windows com GCC, três amostras por cenário. Uma nova varredura pode sugerir outras combinações e nunca modifica a biblioteca.
 
 | Macro | Bit | Efeito quando ativo |
 |---|---:|---|
@@ -31,7 +40,7 @@ As variantes qualificadas compartilham um grafo já construído. Cada tarefa tem
 - `rss` mede o pico residente em bytes do processo do motor, incluindo runtime e declarações. Usa o working set no Windows, VmHWM no Linux e rusage quando aplicável. Exclui a memória dos filhos.
 - `read` registra os bytes de leitura reportados pelo processo, via ReadTransferCount no Windows e rchar no Linux. Fica nulo onde indisponível. Inclui leituras atendidas em cache e não mede tráfego físico do disco.
 
-Para cada cenário, divide-se a mediana de cada variante pela melhor da mesma métrica. `velocity` minimiza a média geométrica das razões de tempo, `memory` a das razões de memória e `balanced` a média geométrica dos dois índices. Menor é melhor. Os empates usam o índice combinado e depois a ordem das máscaras. Perfis podem coincidir. Pequenas diferenças podem ser ruído. Repita a varredura com o tamanho de grafo e a máquina de interesse antes de adotar um perfil.
+Para cada cenário, divide-se a mediana de cada variante pela mediana de (0,0) na mesma métrica. `velocity` minimiza a média geométrica das razões de tempo, `memory` a das razões de memória e `balanced` a média geométrica dos dois índices. O baseline tem índice 1 em todas as métricas. Menor é melhor. Os empates usam o índice combinado e depois a ordem das máscaras. Perfis podem coincidir. Pequenas diferenças podem ser ruído. Repita a varredura com o tamanho de grafo e a máquina de interesse antes de adotar um perfil.
 
 Uma varredura completa bem-sucedida grava `bench-results/masks.json` e três headers locais. O JSON contém também as flags `-D`. Para testar um perfil, inclua apenas um dos headers antes de compilar a implementação.
 
@@ -56,4 +65,4 @@ Todos compilam o mesmo programa com um arquivo principal e `--units` módulos C,
 | `plan`, `certify`, `check-certificate`, `verify` | Com `--extra`, comandos próprios do SFBuild normal sobre o grafo atual |
 | `import` | Com `--extra`, recuperação integral em outro workspace com cache compartilhado somente para leitura, exigindo zero compilações. Inclui emissão das estatísticas JSON |
 
-Use `--tools` para escolher entre `sf`, `sf-fast`, `sf-cache`, `sf-shared`, `ninja`, `make`, `cmake-ninja` e `cmake-make`. As duas opções de cache do SFBuild usam o modo normal. Os perfis importados com `--profiles` também usam o modo normal e só aparecem uma vez por máscara distinta. O modo rápido dispensa E1. O comparativo mede trabalho observado nas receitas de teste e não estabelece equivalência entre as garantias das ferramentas.
+Use `--tools` para escolher entre `sf` (balanced), `sf-reference` (baseline), `sf-fast`, `sf-cache`, `sf-shared`, `ninja`, `make`, `cmake-ninja` e `cmake-make`. As duas opções de cache do SFBuild usam o modo normal. Os perfis importados com `--profiles` incluem o padrão e a referência e só aparecem uma vez por máscara distinta. O campo `masks` do JSON identifica cada combinação. O modo rápido dispensa E1. O comparativo mede trabalho observado nas receitas de teste e não estabelece equivalência entre as garantias das ferramentas.

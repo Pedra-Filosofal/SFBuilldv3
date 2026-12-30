@@ -118,11 +118,10 @@ def rank(valid):
     # Scale each workload independently before giving it equal weight.
     metrics = ("ms", "rss")
     modes = next(iter(valid.values())).keys()
-    best = {(mode, k): min(rows[mode][k]["median"] for rows in valid.values())
-            for mode in modes for k in metrics}
+    baseline = valid["0,0"]
     scores = {}
     for name, rows in valid.items():
-        t, m = (math.exp(sum(math.log(rows[mode][k]["median"] / best[mode, k])
+        t, m = (math.exp(sum(math.log(rows[mode][k]["median"] / baseline[mode][k]["median"])
                               for mode in modes) / len(modes)) for k in metrics)
         scores[name] = dict(velocity=t, memory=m, balanced=math.sqrt(t * m))
     winners = {}
@@ -150,7 +149,7 @@ def sweep(args, work, meta):
     compiled = compile_all(args.cc, work, pairs, args.compile_jobs)
     binaries = {p: exe for p, exe, err in compiled if not err}
     rejected = {"%d,%d" % p: err for p, _, err in compiled if err}
-    report = dict(meta=meta, rejected=rejected, variants={})
+    report = dict(meta=meta, baseline="0,0", rejected=rejected, variants={})
     if REFERENCE not in binaries:
         raise RuntimeError(rejected["0,0"])
     reference = None

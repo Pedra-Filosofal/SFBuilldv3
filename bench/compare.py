@@ -8,7 +8,7 @@ import time
 
 from support import EXE, WIN, compile_c, invoke, save, summary
 
-TOOLS = ("sf", "sf-fast", "sf-cache", "sf-shared", "ninja", "make", "cmake-ninja", "cmake-make")
+TOOLS = ("sf", "sf-reference", "sf-fast", "sf-cache", "sf-shared", "ninja", "make", "cmake-ninja", "cmake-make")
 CASES = ("clean", "noop", "source", "header", "missing")
 FLAGS = "-std=c11 -O0"
 
@@ -151,15 +151,28 @@ def compare(args, work, meta, profiles=None):
     for var in ("MAKEFLAGS", "MFLAGS", "CFLAGS", "CPPFLAGS", "LDFLAGS", "CMAKE_GENERATOR",
                 "SF_TEST_OUTPUT", "SF_TEST_FLAG", "WITH_LIB"):
         env.pop(var, None)
-    binaries, setup = {}, {}
-    if profiles and "sf" not in names:
-        names.append("sf")
+    binaries, setup, pairs = {}, {}, {}
+
+    def driver(name, defines, expected):
+        binaries[name] = work / (name + EXE)
+        setup[name] = compile_c(args.cc, "bench/project.c", binaries[name], defines)
+        proc, _ = invoke([binaries[name], "--bench-masks"], work)
+        pair = tuple(map(int, proc.stdout.strip().split(b",")))
+        if pair != expected:
+            raise ValueError(f"{name} expected {expected}, got {pair}")
+        pairs[name] = pair
+
+    if profiles:
+        for name in ("sf", "sf-reference"):
+            if name not in names:
+                names.append(name)
     if any(name.startswith("sf") for name in names):
-        binaries["sf"] = work / ("sf" + EXE)
-        setup["sf"] = compile_c(args.cc, "bench/project.c", binaries["sf"])
+        driver("sf", [], (7, 3))
+    if "sf-reference" in names:
+        driver("sf-reference", ["-DSF_BUILD_OPT_PROFILE=SF_BUILD_OPT_BASELINE"], (0, 0))
     if profiles:
         from masks import flags, MASKS
-        distinct = {(0, 0): "sf"}
+        distinct = {pair: name for name, pair in pairs.items()}
         for profile in ("balanced", "memory", "velocity"):
             pair = tuple(map(int, profiles[profile]["mask"].split(",")))
             if pair not in MASKS:
@@ -167,10 +180,12 @@ def compare(args, work, meta, profiles=None):
             name = "sf-" + profile
             if pair not in distinct:
                 distinct[pair] = name
-                binaries[name] = work / (name + EXE)
-                setup[name] = compile_c(args.cc, "bench/project.c", binaries[name], flags(pair))
+                driver(name, flags(pair), pair)
                 names.append(name)
             print(f"{name} -> {distinct[pair]} {pair}")
+    for name in names:
+        if name.startswith("sf") and name not in pairs:
+            pairs[name] = pairs["sf"]
     data = {name: {} for name in names}
     rng = random.Random(args.seed)
     for run in range(args.repeat):
@@ -186,7 +201,7 @@ def compare(args, work, meta, profiles=None):
     rows = {name: {case: summary(series) for case, series in cases.items()}
             for name, cases in data.items()}
     save(args.out / "compare.json", dict(meta=meta, tools=versions, flags=FLAGS,
-                                        driver_compile_ms=setup, profiles=profiles, wall_ms=rows))
+                                        driver_compile_ms=setup, masks=pairs, profiles=profiles, wall_ms=rows))
     print("\nMedian wall time (ms)")
     columns = list(dict.fromkeys(k for row in rows.values() for k in row))
     print("tool".ljust(17), *[k.rjust(10) for k in columns])
