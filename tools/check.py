@@ -70,7 +70,7 @@ def equivalence(work):
     counts = Counter(family for family, _ in expected)
     required = dict(kernel=32768, graph=4096, plan=512, projection=512, worker=392,
                     publication=32, cache=512, scope=9, history=64, claim=128,
-                    diagnosis=25, clean=9, session=32, release=16, host=256,
+                    diagnosis=25, clean=9, session=64, release=16, host=256,
                     group=625, impact=8192, native=864, trace=24, wire=300)
     if counts != required:
         sys.exit(f"Unexpected Lean domains: {counts}")
@@ -115,6 +115,8 @@ def equivalence(work):
 
 
 def windows_tests(work, cc):
+    exe = compile_test(work, "tests/integration/fast.c", cc)
+    sp.run([exe], cwd=exe.parent, check=True)
     exe = compile_test(work, "tests/platform/win32.c", cc)
     sp.run([exe], cwd=exe.parent, check=True)
     exe = compile_test(work, "tests/platform/toolchains.c", cc)
@@ -167,7 +169,7 @@ def main():
             if os.name == "nt":
                 windows_tests(work, args.cc)
             elif sys.platform == "darwin":
-                for name in ("api", "workers", "certificates"):
+                for name in ("api", "workers", "certificates", "fast"):
                     exe = compile_test(work, f"tests/integration/{name}.c", args.cc)
                     sp.run([exe], cwd=exe.parent, check=True)
             else:

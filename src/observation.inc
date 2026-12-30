@@ -69,6 +69,7 @@ typedef struct {
     sf_priv_Hash logical, physical, content;
     bool bytes;
     sfz_Inventory *inventory;
+    bool names_only;
 } sfz_Tree;
 static uint32_t sfz_permissions(const sf_priv_Stat *st) {
 #ifdef _WIN32
@@ -115,8 +116,10 @@ static bool sfz_visit_tree(void *user, const char *p, const sf_priv_Stat *st, si
     if (t->inventory)
         sfz_capture_member(t->inventory, p, depth, *dir, sfz_permissions(st), d);
     sfz_tree_node(t, p, *dir, sfz_permissions(st), d);
-    sfz_text(&t->physical, p);
-    sfz_stat_hash(&t->physical, st);
+    if (!t->names_only) {
+        sfz_text(&t->physical, p);
+        sfz_stat_hash(&t->physical, st);
+    }
     return true;
 }
 static bool sfz_file_value(const char *s, const sf_priv_Stat *st, sfz_Value *v, bool bytes) {
@@ -146,8 +149,8 @@ static bool sfz_observe_product(const char *path, SF_Publication kind, sfz_Value
     if (k != SF_REUSED)
         return false;
     if (kind == SF_TREE) {
-        sfz_Tree tree = {sf_priv_hash_init(), sf_priv_hash_init(), sf_priv_hash_init(), true,
-                         inventory};
+        sfz_Tree tree = {
+            sf_priv_hash_init(), sf_priv_hash_init(), sf_priv_hash_init(), true, inventory, false};
         if (!sfz_walk(path, 0, &tree, sfz_visit_tree, NULL))
             return false;
         v->value = sfz_end(&tree.logical);
@@ -364,8 +367,12 @@ static bool sfz_common_context(const SF_Context *ctx, SF_ObsEpoch *e) {
         sfz_text(&scope, shared->scope);
         e->scope = sfz_end(&scope);
     }
-    sfz_Tree tree = {.logical = sf_priv_hash_init(), .physical = sf_priv_hash_init()};
-    sfz_digest(&tree.physical, e->context);
+    /* Search names affect action identity. Physical stability is only compared in E1. */
+    sfz_Tree tree = {.logical = sf_priv_hash_init(), .names_only = ctx->request->fast};
+    if (!tree.names_only) {
+        tree.physical = sf_priv_hash_init();
+        sfz_digest(&tree.physical, e->context);
+    }
     for (size_t i = 0; cfg->roots && cfg->roots[i]; i++) {
         const char *p = cfg->roots[i];
         sf_priv_Stat st;
@@ -374,13 +381,16 @@ static bool sfz_common_context(const SF_Context *ctx, SF_ObsEpoch *e) {
             k = sf_priv_probe(p, &st, false);
         sfz_text(&tree.logical, p);
         sfz_num(&tree.logical, k);
-        sfz_text(&tree.physical, p);
-        sfz_num(&tree.physical, k);
+        if (!tree.names_only) {
+            sfz_text(&tree.physical, p);
+            sfz_num(&tree.physical, k);
+        }
         if (k == SF_ERROR || (k == SF_REUSED && !sfz_walk(p, 0, &tree, sfz_visit_tree, NULL)))
             return false;
     }
     e->names = sfz_end(&tree.logical);
-    e->stability = sfz_end(&tree.physical);
+    if (!tree.names_only)
+        e->stability = sfz_end(&tree.physical);
     return true;
 }
 static bool sfz_observe(const SF_Context *c, SF_ObsEpoch *e, const sfz_Record *results) {
@@ -424,7 +434,8 @@ static bool sfz_observe(const SF_Context *c, SF_ObsEpoch *e, const sfz_Record *r
                     return sfz_error(c->request, SF_DIAG_OBSERVATION, i, s,
                                      "missing or invalid input");
             }
-            if (used && t->policy.discovery != SF_DEP_NONE)
+            if (used && (!used->provisional || c->request->fast) &&
+                t->policy.discovery != SF_DEP_NONE)
                 for (size_t j = 0; j < used->count; j++) {
                     const char *s = used->deps[j];
                     if (sfz_declared(c, i, s) ||

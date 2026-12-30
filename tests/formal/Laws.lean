@@ -251,6 +251,18 @@ theorem commit_sound (done fenced stable cancelled ticket : Bool) (xs : List Out
       done ∧ fenced ∧ stable ∧ xs ≠ [] ∧ (∀ p ∈ xs, Matches p.1 p.2) ∧ ¬cancelled ∧ ¬ticket := by
   simp [commit, admission_iff, accept_iff, and_assoc]
 
+-- A completed fast execution can only write provisional records. Both modes
+-- still require the final cancellation and remote ticket checks.
+def checkpoint (fast accepted cancelled ticket : Bool) :=
+  let saved := commit (fast || accepted) cancelled ticket
+  (saved, saved && fast)
+
+theorem checkpoint_trusted (fast accepted cancelled ticket : Bool) :
+    checkpoint fast accepted cancelled ticket = (true, false) ↔
+      ¬fast ∧ accepted ∧ ¬cancelled ∧ ¬ticket := by
+  cases fast <;> simp [checkpoint, commit, and_assoc]
+  grind
+
 -- An outstanding ticket prevents disposal even after the process exits.
 def retainStage (remote ticket staged : Bool) := remote && ticket && staged
 

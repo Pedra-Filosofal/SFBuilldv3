@@ -174,6 +174,7 @@ static void sfz_help(void) {
          "  Certificate exit 0 valid, 3 stale, 1 error. Trusted producers only.\n"
          "  -jN | -j N | --jobs=N | --jobs N    -k | --keep-going    -q | --quiet\n"
          "  --stats   --explain   --cache   --json (events on stderr)\n"
+         "  --fast    Development only. Skip E1, no caches, verify or certificates.\n"
          "  --shared-cache=ABSOLUTE_DIR --cache-scope=ID [--cache-read-only]\n"
 #ifndef _WIN32
          "  --cache-group    Share new cache entries with a trusted POSIX group\n"
@@ -273,6 +274,8 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
             show_argv = true;
         else if (!strcmp(s, "--stats"))
             stats = true;
+        else if (!strcmp(s, "--fast"))
+            r.fast = true;
         else if (!strcmp(s, "--quiet") || !strcmp(s, "-q"))
             d.quiet = true;
         else if (!strcmp(s, "--explain"))
@@ -356,6 +359,15 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
             selected = true;
         }
     }
+    if (cmd <= SF_CONSUMERS)
+        r.mode = (SF_Mode)cmd;
+    if (r.fast && (cmd == CERTIFY_CMD || cmd == CHECK_CMD))
+        return sfz_usage(&d, "certificates require E1, remove --fast", commands[cmd]);
+    if (r.fast && (cmd == RECOVER_CMD || cmd == TARGETS_CMD || cmd == DB_CMD))
+        return sfz_usage(&d, "--fast is not supported by this command", commands[cmd]);
+    const char *fast_problem = sfz_fast_problem(&r);
+    if (fast_problem)
+        return sfz_usage(&d, fast_problem, NULL);
     if (r.shared.directory && !sfz_absolute(r.shared.directory))
         return sfz_usage(&d, "--shared-cache expected an absolute canonical directory",
                          r.shared.directory);
@@ -402,8 +414,6 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
                                    : "--keep-going");
     if (watchopts && cmd != WATCH_CMD)
         return sfz_usage(&d, "--rounds and --interval-ms are only valid with watch", commands[cmd]);
-    if (cmd <= SF_CONSUMERS)
-        r.mode = (SF_Mode)cmd;
     d.query = cmd >= SF_GRAPH && cmd <= SF_CONSUMERS;
     if (cmd == SF_IMPACT || cmd == SF_CONSUMERS) {
         if (argc - first != 1 || !*argv[first])
@@ -496,22 +506,24 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
             if (stats) {
                 if (d.json)
                     fprintf(stderr,
-                            "{\"schema\":3,\"event\":\"stats\",\"started\":%zu,\"reused\":%zu,"
+                            "{\"schema\":3,\"event\":\"stats\",\"fast\":%s,\"started\":%zu,"
+                            "\"reused\":%zu,"
                             "\"restored\":%zu,\"failed\":%zu,\"pending\":%zu,\"commits\":%zu,"
                             "\"shared_hits\":%zu,\"shared_misses\":%zu,\"shared_stores\":%zu,"
                             "\"shared_skipped\":%zu,\"local_dispatches\":%zu,"
                             "\"remote_dispatches\":%zu,\"remote_uncertain\":%zu,\"result\":%d}\n",
-                            report.started, report.reused, report.restored, report.failed,
-                            report.pending, report.commits, report.shared_hits,
-                            report.shared_misses, report.shared_stores, report.shared_skipped,
-                            report.local_dispatches, report.remote_dispatches,
-                            report.remote_uncertain, report.result);
+                            r.fast ? "true" : "false", report.started, report.reused,
+                            report.restored, report.failed, report.pending, report.commits,
+                            report.shared_hits, report.shared_misses, report.shared_stores,
+                            report.shared_skipped, report.local_dispatches,
+                            report.remote_dispatches, report.remote_uncertain, report.result);
                 else {
-                    fprintf(stderr,
-                            "[sf3] %zu started, %zu reused, %zu restored, %zu failed, %zu pending, "
-                            "%zu commits\n",
-                            report.started, report.reused, report.restored, report.failed,
-                            report.pending, report.commits);
+                    fprintf(
+                        stderr,
+                        "[sf3] %s%zu started, %zu reused, %zu restored, %zu failed, %zu pending, "
+                        "%zu commits\n",
+                        r.fast ? "[fast] " : "", report.started, report.reused, report.restored,
+                        report.failed, report.pending, report.commits);
                     if (r.distributed || report.remote_dispatches)
                         fprintf(stderr, "[sf3] %zu local, %zu remote, %zu unconfirmed\n",
                                 report.local_dispatches, report.remote_dispatches,
@@ -525,7 +537,8 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
                 }
             } else if (!d.json && !d.quiet &&
                        (r.mode == SF_BUILD || r.mode == SF_REBUILD || r.mode == SF_VERIFY)) {
-                fprintf(stderr, "[sf3] %zu reused, %zu executed, ", report.reused, report.started);
+                fprintf(stderr, "[sf3] %s%zu reused, %zu executed, ", r.fast ? "[fast] " : "",
+                        report.reused, report.started);
                 if (report.restored)
                     fprintf(stderr, "%zu restored, ", report.restored);
                 if (status && !report.failed)

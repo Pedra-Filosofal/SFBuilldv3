@@ -16,6 +16,7 @@ typedef struct {
     const char *const *deps;
     size_t count;
     sfz_Detail *detail;
+    bool provisional; /* No independent E1. Never use as accepted evidence. */
 } sfz_Record;
 typedef struct {
     SF_Paths names;
@@ -42,7 +43,7 @@ static void sfz_history_free(sfz_History *h) {
     sf_paths_free(&h->names);
     sfz_release_arena(&h->details);
 }
-/* SF3H v2 reserves up to one million bytes for auxiliary diagnostics. The
+/* SF3H reserves up to one million bytes for auxiliary diagnostics. The
    optional details do not participate in sf_decide. */
 static bool sfz_read_details(sfz_Wire *w, sfz_History *h) {
     char magic[4];
@@ -148,7 +149,8 @@ static bool sfz_load_records(const char *path, sfz_History *h, SF_Digest *bindin
     bool ok =
         sfz_wire_begin(&w, f, (size_t)st.st_size) && sfz_take(&w, magic, 8) &&
         (binding ? (!memcmp(magic, "SF3C\001\0\0\0", 8) && sfz_take(&w, binding->bytes, 32))
-                 : (!memcmp(magic, "SF3H\001\0\0\0", 8) || !memcmp(magic, "SF3H\002\0\0\0", 8))) &&
+                 : (!memcmp(magic, "SF3H\001\0\0\0", 8) || !memcmp(magic, "SF3H\002\0\0\0", 8) ||
+                    !memcmp(magic, "SF3H\003\0\0\0", 8))) &&
         sfz_get32(&w, &n) && n <= SFZ_MAX && n <= (w.n - w.at) / 5;
     for (size_t i = 0; ok && i < n; i++) {
         char *s = sfz_getpath(&w);
@@ -159,18 +161,21 @@ static bool sfz_load_records(const char *path, sfz_History *h, SF_Digest *bindin
         }
         SFZ_PUSH(&h->names, s);
     }
-    ok = ok && sfz_get32(&w, &n) && n <= SFZ_MAX &&
-         n <= (w.n - w.at) / ((!binding && magic[4] == 1) ? 76 : 108) && (!binding || n);
+    bool scoped = binding || (ok && magic[4] >= 2);
+    bool tagged = !binding && ok && magic[4] == 3;
+    size_t minimum = tagged ? 112 : scoped ? 108 : 76;
+    ok = ok && sfz_get32(&w, &n) && n <= SFZ_MAX && n <= (w.n - w.at) / minimum && (!binding || n);
     if (ok)
         h->rows = sf_priv_zero(n, sizeof *h->rows);
     for (size_t i = 0; ok && i < n; i++) {
         sfz_Record *r = h->rows + i;
-        uint32_t id, kind, nrefs;
+        uint32_t id, kind, nrefs, provisional = 0;
         ok = sfz_get32(&w, &id) && id < h->names.n && sfz_get32(&w, &kind) && kind <= SF_TREE &&
+             (!tagged || (sfz_get32(&w, &provisional) && provisional <= 1)) &&
              sfz_take(&w, r->evidence.action.bytes, 32) &&
              sfz_take(&w, r->evidence.product.bytes, 32) &&
-             ((!binding && magic[4] == 1) || sfz_take(&w, r->scope.bytes, 32)) &&
-             sfz_get32(&w, &nrefs) && nrefs <= SFZ_MAX && nrefs <= (w.n - w.at) / 4;
+             (!scoped || sfz_take(&w, r->scope.bytes, 32)) && sfz_get32(&w, &nrefs) &&
+             nrefs <= SFZ_MAX && nrefs <= (w.n - w.at) / 4;
         if (!ok)
             break;
         r->path = h->names.v[id];
@@ -180,6 +185,7 @@ static bool sfz_load_records(const char *path, sfz_History *h, SF_Digest *bindin
             break;
         }
         r->kind = (SF_Publication)kind;
+        r->provisional = provisional != 0;
         r->evidence.complete = r->evidence.present = true;
         const char **refs = sf_priv_zero(nrefs, sizeof *refs);
         r->deps = refs;
@@ -216,10 +222,15 @@ static bool sfz_save_records(const char *path, const sfz_History *old, const sfz
         if (sfz_insert(&paths, old->rows[i].path, 0))
             all[total++] = old->rows[i];
     qsort(all, total, sizeof *all, sfz_record_cmp);
-    for (size_t i = 0; i < total; i++)
+    /* Trust belongs to the mandatory record, never the optional SFD1 section.
+       Older readers must reject a mixed checkpoint instead of trusting it. */
+    bool tagged = false;
+    for (size_t i = 0; i < total; i++) {
+        tagged |= all[i].provisional;
         for (size_t j = 0; j < all[i].count; j++)
             sfz_insert(&paths, all[i].deps[j], 0);
-    if (paths.n > SFZ_MAX) {
+    }
+    if (paths.n > SFZ_MAX || (binding && tagged)) {
         free(paths.v);
         free(all);
         return false;
@@ -235,7 +246,7 @@ static bool sfz_save_records(const char *path, const sfz_History *old, const sfz
     bool ok = false;
     if (f) {
         sfz_Writer w = {.f = f, .h = sf_priv_hash_init(), .ok = true};
-        sfz_write(&w, binding ? "SF3C\001\0\0\0" : "SF3H\002\0\0\0", 8);
+        sfz_write(&w, binding ? "SF3C\001\0\0\0" : tagged ? "SF3H\003\0\0\0" : "SF3H\002\0\0\0", 8);
         if (binding)
             sfz_write(&w, binding->bytes, 32);
         sfz_write32(&w, at);
@@ -248,6 +259,8 @@ static bool sfz_save_records(const char *path, const sfz_History *old, const sfz
             const sfz_Record *r = all + i;
             sfz_write32(&w, sfz_lookup(&paths, r->path));
             sfz_write32(&w, r->kind);
+            if (tagged)
+                sfz_write32(&w, r->provisional);
             sfz_write(&w, r->evidence.action.bytes, 32);
             sfz_write(&w, r->evidence.product.bytes, 32);
             sfz_write(&w, r->scope.bytes, 32);

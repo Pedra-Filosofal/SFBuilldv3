@@ -54,6 +54,43 @@ def result(d, name="app"):
     return sp.run([d / name], cwd=d, capture_output=True, timeout=4).returncode
 
 
+def fast_mode(base):
+    d = workspace(base, "fast-cli")
+    (d / "src/main.c").write_text('#include "value.h"\nint main(void){return VALUE;}\n')
+    header = d / "src/value.h"
+    header.write_text("#define VALUE 0\n")
+    assert "--fast" in build(d, "--help").stdout
+    for cmd in ("verify", "certify", "check-certificate", "--cache", "--shared-cache=store", "clean"):
+        error = json.loads(build(d, cmd, "--fast", "--json", code=2).stderr)
+        assert error["event"] == "error" and "--fast" in error["detail"]
+    assert not (d / ".sf-v3").exists()
+    events = [json.loads(row) for row in build(d, "--fast", "--json").stderr.splitlines()]
+    assert not any(e["event"] == "accept" for e in events)
+    assert events[-1]["event"] == "commit" and events[-1]["detail"] == "provisional"
+    assert "[fast] 2 reused, 0 executed" in build(d, "run", "--fast").stderr
+    again = stats(d, "plan", "--fast")
+    assert again["fast"] and again["reused"] == 2 and not again["pending"]
+    assert "provisional output from --fast" in build(d, "why").stderr
+    for options in ([], ["--fast"]):
+        rows = [json.loads(line) for line in build(d, "provenance", *options).stdout.splitlines()]
+        assert len(rows) == 2 and all(p["provisional"] for p in rows)
+        assert all(p["predicted_current"] == bool(options) for p in rows)
+    assert stats(d, "plan")["pending"] == 2
+    build(d, "certify", "--", "proof.sf3c", code=3)
+    assert not (d / "proof.sf3c").exists()
+    header.write_text("#define VALUE 42\n")
+    assert stats(d, "--fast")["started"] == 2
+    build(d, "--fast", "run", code=42)
+    normal = stats(d, "--cache")
+    assert not normal["fast"] and normal["started"] == 2 and not normal["restored"]
+    build(d, "certify", "--", "proof.sf3c")
+    assert stats(d, "--fast")["reused"] == 2
+    assert stats(d, "--fast", "rebuild")["started"] == 2
+    assert "[fast] 2 reused" in build(d, "watch", "--fast", "--rounds=1").stderr
+    assert stats(d, "verify")["started"] == 4
+    assert stats(d)["reused"] == 2
+
+
 def cli_feedback(base):
     d = workspace(base, "feedback")
     main = d / "src/main.c"
@@ -302,6 +339,10 @@ def shared_builds(base):
     assert (b / "app").read_bytes() == app and result(b) == 15
     hot = stats(b, *options)
     assert (hot["reused"], hot["shared_hits"], hot["commits"]) == (3, 0, 0)
+    assert stats(b, "rebuild", "--fast")["started"] == 3
+    recovered = stats(b, *options)
+    assert recovered["shared_hits"] == 3 and not recovered["started"], recovered
+    assert stats(b, *options)["reused"] == 3 and cache_snapshot(replica) == before
     impact = build(b, "impact", *options, "--", "src/value.h").stdout.splitlines()
     assert len(impact) == 2 and all(json.loads(line)["event"] == "affected" for line in impact)
     build(b, "clean", *options)
@@ -907,6 +948,7 @@ if __name__ == "__main__":
             run([*cc, *flags, *opts, ROOT/"tests/platform/kqueue_sim.c", "-o", work/"kqueue"], ROOT)
             print(run([work/"kqueue"],work).stdout, end="")
         cli_feedback(work)
+        fast_mode(work)
         certificates(work)
         remote_cli(work)
         msvc_fixture(work)

@@ -93,7 +93,10 @@ static bool sfz_admit(const SF_Context *ctx, const SF_ObsEpoch *e, SF_Execution 
         x->busy[j->worker]++;
         x->next_worker = (j->worker + 1) % d->n;
     }
-    sfz_origin(x, base, host ? SF_ORIGIN_SSH : SF_ORIGIN_LOCAL, host);
+    if (r->fast)
+        x->rows[base].detail = NULL;
+    else
+        sfz_origin(x, base, host ? SF_ORIGIN_SSH : SF_ORIGIN_LOCAL, host);
     if (host)
         report->remote_dispatches++;
     else

@@ -63,6 +63,7 @@ Compile a receita com `cc -std=c11 -O2 build.c -o build`. Declare `SF_BUILD_IMPL
 | Comando | Efeito |
 |---|---|
 | `build`, `build -- produto` | Constrói tudo ou o fechamento dos produtores do alvo |
+| `build --fast` | Pula a segunda leitura de validação e grava produtos provisórios para desenvolvimento |
 | `distributed --worker=local,2 --executor-id=dev-v1` | Usa um pool. Acrescente `--worker=builder,4` para um alias SSH com quatro slots |
 | `recover` | Lista tickets pendentes em JSON Lines. Veja [recuperação remota](docs/receitas.md#recuperação-remota) antes de liberar o estado |
 | `plan` | Prevê as ações sem iniciar processos ou escrever estado. Um consumidor pendente pode vir a ser reutilizado |
@@ -81,6 +82,23 @@ Compile a receita com `cc -std=c11 -O2 build.c -o build`. Declare `SF_BUILD_IMPL
 O perfil padrão usa `.sf-v3/app` para o estado em Linux e `.sf-v3/app.obj` para os objetos. Os perfis `debug`, `release`, `size` e `sanitize` têm caminhos próprios. O plano e as consultas leem um snapshot sem lock e pressupõem estabilidade durante a consulta.
 
 Um certificado registra as condições de reuso para um diretório de trabalho confiável. Não tem assinatura digital. Use `certify` após um build aceito e `check-certificate` para conferir os produtos mesmo sem o histórico local.
+
+## Modo rápido para desenvolvimento
+
+```sh
+./build run --fast
+./build watch --fast --jobs 4
+./build why
+./build
+```
+
+O build normal executa cada tarefa pendente uma vez. Depois, relê as entradas, as ferramentas e os produtos para confirmar que o resultado continua válido (E1). Só `verify` executa o grafo duas vezes. Use `--fast` para dispensar E1 durante o desenvolvimento. Na API C, passe `(SF_Request){.fast = true}` a `sf_build` ou `sf_project`.
+
+O próximo build rápido pode reutilizar as saídas provisórias. Uma edição que persiste costuma ser detectada na próxima rodada. Se o arquivo mudar e voltar ao conteúdo anterior enquanto o compilador o lê, um resultado obsoleto pode sobreviver a várias rodadas rápidas. **Para produção, rode o build sem `--fast`**. O motor refaz as tarefas provisórias solicitadas ou recupera resultados de um cache compartilhado confiável quando configurado. As tarefas já validadas continuam elegíveis para reuso.
+
+Use `why` para identificar as tarefas que o build normal precisa refazer e `why --fast` para ver a decisão de desenvolvimento. A opção também funciona com `plan`, `provenance`, `rebuild` e `distributed`. O resumo indica `[fast]`, as estatísticas JSON incluem `fast` e a proveniência indica `provisional` por produto.
+
+Combinar `--fast` com `--cache`, cache compartilhado, `verify`, `certify` ou `check-certificate` gera erro de uso. A emissão de um certificado permanece pendente enquanto o grafo contiver resultados provisórios. O comando `clean` normal cobre os dois modos.
 
 ## Progresso e diagnóstico
 

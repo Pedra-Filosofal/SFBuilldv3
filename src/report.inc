@@ -55,6 +55,7 @@ static bool sfz_provenance_json(void *user, const SF_Provenance *p) {
     printf(",\"kind\":\"%s\",\"history\":%s,\"origin\":\"%s\",\"worker\":", kinds[p->kind],
            sfz_bool(old != NULL), sources[p->origin]);
     sfz_json_string(stdout, p->worker);
+    printf(",\"provisional\":%s", sfz_bool(p->provisional));
     printf(",\"predicted_current\":%s,\"action_equal\":%s,\"result_equal\":%s,\"reason\":",
            sfz_bool(p->predicted_current), sfz_truth_json(p->action_equal),
            sfz_truth_json(p->result_equal));

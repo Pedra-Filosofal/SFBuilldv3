@@ -183,8 +183,10 @@ static bool sfz_finish(const SF_Context *ctx, const SF_ObsEpoch *e, SF_Execution
     }
     x->changed = true;
     if (!repair) {
-        for (size_t u = base; u < end; u++)
+        for (size_t u = base; u < end; u++) {
             x->rows[u].scope = e->scope;
+            x->rows[u].provisional = ctx->request->fast;
+        }
         x->history_dirty = true;
     }
     return true;
@@ -197,14 +199,12 @@ static bool sfz_prepare_row(const SF_Context *ctx, const SF_ObsEpoch *e, SF_Exec
     const sfz_Record *prev = sfz_previous(ctx->history, g->out[base].path);
     if (prev)
         x->rows[base].detail = prev->detail;
-    if (prev && t->policy.discovery != SF_DEP_NONE) {
+    if (prev && (!prev->provisional || ctx->request->fast) && t->policy.discovery != SF_DEP_NONE) {
         x->rows[base].deps = prev->deps;
         x->rows[base].count = prev->count;
     }
     for (size_t u = base; u < end; u++) {
         sfz_Record *r = x->rows + u;
-        if (prev)
-            r->scope = prev->scope;
         r->kind = g->out[u].kind;
         r->path = g->out[u].path;
         r->evidence.product = e->products[u].value;
@@ -217,8 +217,17 @@ static bool sfz_prepare_row(const SF_Context *ctx, const SF_ObsEpoch *e, SF_Exec
     }
     *why = (SF_FpDiag){SF_REUSED, SF_MATCH};
     for (size_t u = base; u < end; u++) {
-        const sfz_Record *r = x->rows + u;
+        sfz_Record *r = x->rows + u;
         const sfz_Record *old = sfz_previous(ctx->history, r->path);
+        if (old) {
+            /* A different task can dirty this checkpoint even on a hit. */
+            r->scope = old->scope;
+            r->provisional = old->provisional;
+            if (old->provisional && !ctx->request->fast) {
+                *why = (SF_FpDiag){SF_PENDING, SF_PROVISIONAL};
+                break;
+            }
+        }
         if (!sfz_scope_matches(old, e->scope)) {
             *why = (SF_FpDiag){SF_PENDING, SF_ACTION_CHANGED};
             break;

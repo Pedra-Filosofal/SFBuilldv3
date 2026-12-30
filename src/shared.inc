@@ -73,7 +73,7 @@ static bool sfz_fetch_group(const SF_Context *ctx, const SF_ObsEpoch *e, SF_Exec
         const sfz_Product *o = g->out + u;
         const sfz_Artifact *a = items + (u - base);
         const sfz_Record *prior = sfz_previous(ctx->history, o->path);
-        if (prior && sfz_scope_matches(prior, e->scope) &&
+        if (prior && !prior->provisional && sfz_scope_matches(prior, e->scope) &&
             sfz_equal(prior->evidence.action, candidate->evidence.action) &&
             !sfz_equal(prior->evidence.product, a->product)) {
             sfz_emit(ctx->request, SF_EV_WARNING, i, o->path,

@@ -43,6 +43,7 @@ const char *sf_reason(SF_Reason r) {
                                        "producer pending",
                                        "incomplete evidence",
                                        "unstable context",
-                                       "unconfirmed execution"};
+                                       "unconfirmed execution",
+                                       "provisional output from --fast"};
     return (unsigned)r < sizeof text / sizeof *text ? text[r] : "invalid reason";
 }

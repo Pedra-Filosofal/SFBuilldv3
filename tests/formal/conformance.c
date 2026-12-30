@@ -310,10 +310,12 @@ static unsigned history(unsigned n) {
                           .scope = label(j)};
         if (bit(n, j)) {
             old[j] = row;
+            old[j].provisional = j != 1;
             old[j].evidence.product = label(1);
         }
         if (bit(n, j + 3)) {
             delta[j] = row;
+            delta[j].provisional = j == 1;
             delta[j].evidence.product = label(2);
         }
     }
@@ -328,6 +330,7 @@ static unsigned history(unsigned n) {
             continue;
         count++;
         assert(r->kind == j && r->count == 3 && sfz_equal(r->scope, label(j)));
+        assert(r->provisional == (bit(n, j + 3) ? j == 1 : j != 1));
         for (unsigned k = 0; k < 3; k++)
             assert(!strcmp(r->deps[k], deps[k]));
         result += (unsigned)r->evidence.product.bytes[31] << (2 * j);
@@ -443,13 +446,16 @@ static void inject(void *user, const SF_Event *e) {
             put("a", 1);
     } else if (e->kind == SF_EV_ACCEPT) {
         t->accepted = true;
+    } else if (e->kind == SF_EV_COMMIT) {
+        t->committed = true;
+    }
+    /* The last event before the commit barrier depends on the mode. */
+    if (e->kind == SF_EV_ACCEPT || (bit(t->flags, 5) && e->kind == SF_EV_FINISH)) {
         t->cancelled = bit(t->flags, 3);
         if (bit(t->flags, 4)) {
             assert(sf_mkdirs("state/pending"));
             put("state/pending/ticket-ABC123", 1);
         }
-    } else if (e->kind == SF_EV_COMMIT) {
-        t->committed = true;
     }
 }
 
@@ -474,12 +480,18 @@ static unsigned session(unsigned n, const char *self) {
     assert(sfz_product_value(history_path, SF_FILE, &before) && before.present);
     put("input", 2);
     Trace trace = {.flags = n};
-    SF_Request request = {.observer = {inject, &trace}, .cancelled = cancelled, .user = &trace};
+    SF_Request request = {
+        .observer = {inject, &trace}, .cancelled = cancelled, .user = &trace, .fast = bit(n, 5)};
     SF_Report result = sf_build(&cfg, request);
     assert(trace.finished && result.started == 1 && result.commits == trace.committed);
     assert(result.result == (trace.committed ? SF_EXECUTED : SF_ERROR));
     assert(sfz_product_value(history_path, SF_FILE, &after) && after.present);
     bool changed = !sfz_equal(before.value, after.value);
+    sfz_History saved = {0};
+    assert(sfz_load(history_path, &saved) && saved.count == 2);
+    bool provisional = saved.rows[0].provisional;
+    assert(saved.rows[1].provisional == provisional);
+    sfz_history_free(&saved);
     assert(sf_remove_tree("state"));
     put("input", 1);
     SF_Result checked = sf_check_certificate(&cfg, initial, proof);
@@ -488,7 +500,7 @@ static unsigned session(unsigned n, const char *self) {
     sf_certificate_free(proof);
     assert(!remove("proof.sf3c") && !remove("input"));
     return trace.accepted + 2 * trace.committed + 4 * changed + 8 * (checked == SF_REUSED) +
-           16 * consume("z") + 64 * consume("a");
+           16 * consume("z") + 64 * consume("a") + 256 * provisional;
 }
 
 #include "composition.inc"

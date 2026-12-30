@@ -31,7 +31,8 @@ typedef enum {
     SF_BLOCKED,
     SF_INCOMPLETE,
     SF_UNSTABLE,
-    SF_UNCONFIRMED
+    SF_UNCONFIRMED,
+    SF_PROVISIONAL
 } SF_Reason;
 typedef struct {
     unsigned char bytes[32];
@@ -204,6 +205,7 @@ typedef struct {
     size_t discovered_count;
     SF_Truth action_equal, result_equal;
     bool predicted_current, incidences_current;
+    bool provisional; /* Historical product was built without E1. */
     SF_Origin origin; /* last accepted production or import */
     const char *worker;
     const SF_Explanation *explanation;
@@ -264,6 +266,7 @@ typedef struct {
     bool explain;
     SF_ProvenanceVisitor provenance; /* SF_PLAN only. False aborts the query. */
     void *provenance_user;
+    bool fast; /* Development only. Skip E1 and allow provisional reuse in build/rebuild/plan. */
 } SF_Request;
 typedef struct {
     SF_Result result;
@@ -437,7 +440,8 @@ const char *sf_reason(SF_Reason r) {
                                        "producer pending",
                                        "incomplete evidence",
                                        "unstable context",
-                                       "unconfirmed execution"};
+                                       "unconfirmed execution",
+                                       "provisional output from --fast"};
     return (unsigned)r < sizeof text / sizeof *text ? text[r] : "invalid reason";
 }
 
@@ -2761,6 +2765,7 @@ typedef struct {
     const char *const *deps;
     size_t count;
     sfz_Detail *detail;
+    bool provisional; /* No independent E1. Never use as accepted evidence. */
 } sfz_Record;
 typedef struct {
     SF_Paths names;
@@ -2787,7 +2792,7 @@ static void sfz_history_free(sfz_History *h) {
     sf_paths_free(&h->names);
     sfz_release_arena(&h->details);
 }
-/* SF3H v2 reserves up to one million bytes for auxiliary diagnostics. The
+/* SF3H reserves up to one million bytes for auxiliary diagnostics. The
    optional details do not participate in sf_decide. */
 static bool sfz_read_details(sfz_Wire *w, sfz_History *h) {
     char magic[4];
@@ -2893,7 +2898,8 @@ static bool sfz_load_records(const char *path, sfz_History *h, SF_Digest *bindin
     bool ok =
         sfz_wire_begin(&w, f, (size_t)st.st_size) && sfz_take(&w, magic, 8) &&
         (binding ? (!memcmp(magic, "SF3C\001\0\0\0", 8) && sfz_take(&w, binding->bytes, 32))
-                 : (!memcmp(magic, "SF3H\001\0\0\0", 8) || !memcmp(magic, "SF3H\002\0\0\0", 8))) &&
+                 : (!memcmp(magic, "SF3H\001\0\0\0", 8) || !memcmp(magic, "SF3H\002\0\0\0", 8) ||
+                    !memcmp(magic, "SF3H\003\0\0\0", 8))) &&
         sfz_get32(&w, &n) && n <= SFZ_MAX && n <= (w.n - w.at) / 5;
     for (size_t i = 0; ok && i < n; i++) {
         char *s = sfz_getpath(&w);
@@ -2904,18 +2910,21 @@ static bool sfz_load_records(const char *path, sfz_History *h, SF_Digest *bindin
         }
         SFZ_PUSH(&h->names, s);
     }
-    ok = ok && sfz_get32(&w, &n) && n <= SFZ_MAX &&
-         n <= (w.n - w.at) / ((!binding && magic[4] == 1) ? 76 : 108) && (!binding || n);
+    bool scoped = binding || (ok && magic[4] >= 2);
+    bool tagged = !binding && ok && magic[4] == 3;
+    size_t minimum = tagged ? 112 : scoped ? 108 : 76;
+    ok = ok && sfz_get32(&w, &n) && n <= SFZ_MAX && n <= (w.n - w.at) / minimum && (!binding || n);
     if (ok)
         h->rows = sf_priv_zero(n, sizeof *h->rows);
     for (size_t i = 0; ok && i < n; i++) {
         sfz_Record *r = h->rows + i;
-        uint32_t id, kind, nrefs;
+        uint32_t id, kind, nrefs, provisional = 0;
         ok = sfz_get32(&w, &id) && id < h->names.n && sfz_get32(&w, &kind) && kind <= SF_TREE &&
+             (!tagged || (sfz_get32(&w, &provisional) && provisional <= 1)) &&
              sfz_take(&w, r->evidence.action.bytes, 32) &&
              sfz_take(&w, r->evidence.product.bytes, 32) &&
-             ((!binding && magic[4] == 1) || sfz_take(&w, r->scope.bytes, 32)) &&
-             sfz_get32(&w, &nrefs) && nrefs <= SFZ_MAX && nrefs <= (w.n - w.at) / 4;
+             (!scoped || sfz_take(&w, r->scope.bytes, 32)) && sfz_get32(&w, &nrefs) &&
+             nrefs <= SFZ_MAX && nrefs <= (w.n - w.at) / 4;
         if (!ok)
             break;
         r->path = h->names.v[id];
@@ -2925,6 +2934,7 @@ static bool sfz_load_records(const char *path, sfz_History *h, SF_Digest *bindin
             break;
         }
         r->kind = (SF_Publication)kind;
+        r->provisional = provisional != 0;
         r->evidence.complete = r->evidence.present = true;
         const char **refs = sf_priv_zero(nrefs, sizeof *refs);
         r->deps = refs;
@@ -2961,10 +2971,15 @@ static bool sfz_save_records(const char *path, const sfz_History *old, const sfz
         if (sfz_insert(&paths, old->rows[i].path, 0))
             all[total++] = old->rows[i];
     qsort(all, total, sizeof *all, sfz_record_cmp);
-    for (size_t i = 0; i < total; i++)
+    /* Trust belongs to the mandatory record, never the optional SFD1 section.
+       Older readers must reject a mixed checkpoint instead of trusting it. */
+    bool tagged = false;
+    for (size_t i = 0; i < total; i++) {
+        tagged |= all[i].provisional;
         for (size_t j = 0; j < all[i].count; j++)
             sfz_insert(&paths, all[i].deps[j], 0);
-    if (paths.n > SFZ_MAX) {
+    }
+    if (paths.n > SFZ_MAX || (binding && tagged)) {
         free(paths.v);
         free(all);
         return false;
@@ -2980,7 +2995,7 @@ static bool sfz_save_records(const char *path, const sfz_History *old, const sfz
     bool ok = false;
     if (f) {
         sfz_Writer w = {.f = f, .h = sf_priv_hash_init(), .ok = true};
-        sfz_write(&w, binding ? "SF3C\001\0\0\0" : "SF3H\002\0\0\0", 8);
+        sfz_write(&w, binding ? "SF3C\001\0\0\0" : tagged ? "SF3H\003\0\0\0" : "SF3H\002\0\0\0", 8);
         if (binding)
             sfz_write(&w, binding->bytes, 32);
         sfz_write32(&w, at);
@@ -2993,6 +3008,8 @@ static bool sfz_save_records(const char *path, const sfz_History *old, const sfz
             const sfz_Record *r = all + i;
             sfz_write32(&w, sfz_lookup(&paths, r->path));
             sfz_write32(&w, r->kind);
+            if (tagged)
+                sfz_write32(&w, r->provisional);
             sfz_write(&w, r->evidence.action.bytes, 32);
             sfz_write(&w, r->evidence.product.bytes, 32);
             sfz_write(&w, r->scope.bytes, 32);
@@ -3545,6 +3562,7 @@ typedef struct {
     sf_priv_Hash logical, physical, content;
     bool bytes;
     sfz_Inventory *inventory;
+    bool names_only;
 } sfz_Tree;
 static uint32_t sfz_permissions(const sf_priv_Stat *st) {
 #ifdef _WIN32
@@ -3591,8 +3609,10 @@ static bool sfz_visit_tree(void *user, const char *p, const sf_priv_Stat *st, si
     if (t->inventory)
         sfz_capture_member(t->inventory, p, depth, *dir, sfz_permissions(st), d);
     sfz_tree_node(t, p, *dir, sfz_permissions(st), d);
-    sfz_text(&t->physical, p);
-    sfz_stat_hash(&t->physical, st);
+    if (!t->names_only) {
+        sfz_text(&t->physical, p);
+        sfz_stat_hash(&t->physical, st);
+    }
     return true;
 }
 static bool sfz_file_value(const char *s, const sf_priv_Stat *st, sfz_Value *v, bool bytes) {
@@ -3622,8 +3642,8 @@ static bool sfz_observe_product(const char *path, SF_Publication kind, sfz_Value
     if (k != SF_REUSED)
         return false;
     if (kind == SF_TREE) {
-        sfz_Tree tree = {sf_priv_hash_init(), sf_priv_hash_init(), sf_priv_hash_init(), true,
-                         inventory};
+        sfz_Tree tree = {
+            sf_priv_hash_init(), sf_priv_hash_init(), sf_priv_hash_init(), true, inventory, false};
         if (!sfz_walk(path, 0, &tree, sfz_visit_tree, NULL))
             return false;
         v->value = sfz_end(&tree.logical);
@@ -3840,8 +3860,12 @@ static bool sfz_common_context(const SF_Context *ctx, SF_ObsEpoch *e) {
         sfz_text(&scope, shared->scope);
         e->scope = sfz_end(&scope);
     }
-    sfz_Tree tree = {.logical = sf_priv_hash_init(), .physical = sf_priv_hash_init()};
-    sfz_digest(&tree.physical, e->context);
+    /* Search names affect action identity. Physical stability is only compared in E1. */
+    sfz_Tree tree = {.logical = sf_priv_hash_init(), .names_only = ctx->request->fast};
+    if (!tree.names_only) {
+        tree.physical = sf_priv_hash_init();
+        sfz_digest(&tree.physical, e->context);
+    }
     for (size_t i = 0; cfg->roots && cfg->roots[i]; i++) {
         const char *p = cfg->roots[i];
         sf_priv_Stat st;
@@ -3850,13 +3874,16 @@ static bool sfz_common_context(const SF_Context *ctx, SF_ObsEpoch *e) {
             k = sf_priv_probe(p, &st, false);
         sfz_text(&tree.logical, p);
         sfz_num(&tree.logical, k);
-        sfz_text(&tree.physical, p);
-        sfz_num(&tree.physical, k);
+        if (!tree.names_only) {
+            sfz_text(&tree.physical, p);
+            sfz_num(&tree.physical, k);
+        }
         if (k == SF_ERROR || (k == SF_REUSED && !sfz_walk(p, 0, &tree, sfz_visit_tree, NULL)))
             return false;
     }
     e->names = sfz_end(&tree.logical);
-    e->stability = sfz_end(&tree.physical);
+    if (!tree.names_only)
+        e->stability = sfz_end(&tree.physical);
     return true;
 }
 static bool sfz_observe(const SF_Context *c, SF_ObsEpoch *e, const sfz_Record *results) {
@@ -3900,7 +3927,8 @@ static bool sfz_observe(const SF_Context *c, SF_ObsEpoch *e, const sfz_Record *r
                     return sfz_error(c->request, SF_DIAG_OBSERVATION, i, s,
                                      "missing or invalid input");
             }
-            if (used && t->policy.discovery != SF_DEP_NONE)
+            if (used && (!used->provisional || c->request->fast) &&
+                t->policy.discovery != SF_DEP_NONE)
                 for (size_t j = 0; j < used->count; j++) {
                     const char *s = used->deps[j];
                     if (sfz_declared(c, i, s) ||
@@ -5540,8 +5568,10 @@ static bool sfz_finish(const SF_Context *ctx, const SF_ObsEpoch *e, SF_Execution
     }
     x->changed = true;
     if (!repair) {
-        for (size_t u = base; u < end; u++)
+        for (size_t u = base; u < end; u++) {
             x->rows[u].scope = e->scope;
+            x->rows[u].provisional = ctx->request->fast;
+        }
         x->history_dirty = true;
     }
     return true;
@@ -5554,14 +5584,12 @@ static bool sfz_prepare_row(const SF_Context *ctx, const SF_ObsEpoch *e, SF_Exec
     const sfz_Record *prev = sfz_previous(ctx->history, g->out[base].path);
     if (prev)
         x->rows[base].detail = prev->detail;
-    if (prev && t->policy.discovery != SF_DEP_NONE) {
+    if (prev && (!prev->provisional || ctx->request->fast) && t->policy.discovery != SF_DEP_NONE) {
         x->rows[base].deps = prev->deps;
         x->rows[base].count = prev->count;
     }
     for (size_t u = base; u < end; u++) {
         sfz_Record *r = x->rows + u;
-        if (prev)
-            r->scope = prev->scope;
         r->kind = g->out[u].kind;
         r->path = g->out[u].path;
         r->evidence.product = e->products[u].value;
@@ -5574,8 +5602,17 @@ static bool sfz_prepare_row(const SF_Context *ctx, const SF_ObsEpoch *e, SF_Exec
     }
     *why = (SF_FpDiag){SF_REUSED, SF_MATCH};
     for (size_t u = base; u < end; u++) {
-        const sfz_Record *r = x->rows + u;
+        sfz_Record *r = x->rows + u;
         const sfz_Record *old = sfz_previous(ctx->history, r->path);
+        if (old) {
+            /* A different task can dirty this checkpoint even on a hit. */
+            r->scope = old->scope;
+            r->provisional = old->provisional;
+            if (old->provisional && !ctx->request->fast) {
+                *why = (SF_FpDiag){SF_PENDING, SF_PROVISIONAL};
+                break;
+            }
+        }
         if (!sfz_scope_matches(old, e->scope)) {
             *why = (SF_FpDiag){SF_PENDING, SF_ACTION_CHANGED};
             break;
@@ -5696,7 +5733,7 @@ static bool sfz_fetch_group(const SF_Context *ctx, const SF_ObsEpoch *e, SF_Exec
         const sfz_Product *o = g->out + u;
         const sfz_Artifact *a = items + (u - base);
         const sfz_Record *prior = sfz_previous(ctx->history, o->path);
-        if (prior && sfz_scope_matches(prior, e->scope) &&
+        if (prior && !prior->provisional && sfz_scope_matches(prior, e->scope) &&
             sfz_equal(prior->evidence.action, candidate->evidence.action) &&
             !sfz_equal(prior->evidence.product, a->product)) {
             sfz_emit(ctx->request, SF_EV_WARNING, i, o->path,
@@ -5960,7 +5997,7 @@ static void sfz_explain_action(const SF_Context *c, const SF_ObsEpoch *e, const 
         }
         return;
     }
-    if (d->reason == SF_FORCED || d->reason == SF_COLD)
+    if (d->reason == SF_FORCED || d->reason == SF_COLD || d->reason == SF_PROVISIONAL)
         return;
     for (size_t u = g->first[i]; u < g->first[i + 1]; u++) {
         const sfz_Record *r = x->rows + u, *prior = sfz_previous(c->history, r->path);
@@ -6051,9 +6088,9 @@ static bool sfz_describe(const SF_Context *c, const SF_ObsEpoch *e, SF_Execution
     if (!r->provenance)
         return true;
     const sfz_Detail *detail = old ? old->detail : NULL;
-    bool current = old && row->evidence.complete &&
-                   sfz_equal(old->evidence.action, row->evidence.action) &&
-                   sfz_scope_matches(old, e->scope) && why.reason != SF_FORCED;
+    bool current =
+        old && row->evidence.complete && sfz_equal(old->evidence.action, row->evidence.action) &&
+        sfz_scope_matches(old, e->scope) && why.reason != SF_FORCED && why.reason != SF_PROVISIONAL;
     for (size_t u = base; u < g->first[i + 1]; u++) {
         const sfz_Record *product = x->rows + u, *prior = sfz_previous(c->history, product->path);
         const SF_Evidence *v = &product->evidence;
@@ -6077,6 +6114,7 @@ static bool sfz_describe(const SF_Context *c, const SF_ObsEpoch *e, SF_Execution
                     : SF_UNKNOWN,
             .predicted_current = why.result == SF_REUSED,
             .incidences_current = same_task && current,
+            .provisional = prior && prior->provisional,
             .origin = same_task && detail ? detail->origin : SF_ORIGIN_UNKNOWN,
             .worker = same_task && detail ? detail->worker : NULL,
             .explanation = d,
@@ -6184,7 +6222,10 @@ static bool sfz_admit(const SF_Context *ctx, const SF_ObsEpoch *e, SF_Execution 
         x->busy[j->worker]++;
         x->next_worker = (j->worker + 1) % d->n;
     }
-    sfz_origin(x, base, host ? SF_ORIGIN_SSH : SF_ORIGIN_LOCAL, host);
+    if (r->fast)
+        x->rows[base].detail = NULL;
+    else
+        sfz_origin(x, base, host ? SF_ORIGIN_SSH : SF_ORIGIN_LOCAL, host);
     if (host)
         report->remote_dispatches++;
     else
@@ -6421,7 +6462,7 @@ static bool sfz_run_rounds(const SF_Context *ctx, const char *path, size_t cap, 
             else
                 ok = sfz_execute(ctx, &e, x, cap, rep);
         }
-        if (ok && (!readonly || (ctx->certifying && !rep->pending)))
+        if (ok && !r->fast && (!readonly || (ctx->certifying && !rep->pending)))
             ok = sfz_accept_round(ctx, &e, x);
         sfz_epoch_free(&e);
     }
@@ -6438,15 +6479,16 @@ static bool sfz_run_rounds(const SF_Context *ctx, const char *path, size_t cap, 
         }
     }
     SF_Execution *last = rounds + count - 1;
+    if (ok && !readonly && (last->changed || r->fast) &&
+        (sfz_cancelled(r) || !sfz_fenced(ctx->guard)))
+        ok = sfz_error(r, SF_DIAG_ACCEPTANCE, SIZE_MAX, path, "commit cancelled or fenced");
     if (ok && !readonly && last->changed) {
-        if (sfz_cancelled(r) || !sfz_fenced(ctx->guard))
-            ok = sfz_error(r, SF_DIAG_ACCEPTANCE, SIZE_MAX, path, "commit cancelled or fenced");
-        else if (last->history_dirty &&
-                 !sfz_save_records(path, ctx->history, last->rows, g->products, NULL))
+        if (last->history_dirty &&
+            !sfz_save_records(path, ctx->history, last->rows, g->products, NULL))
             ok = sfz_error(r, SF_DIAG_CHECKPOINT, SIZE_MAX, path, "checkpoint publication failed");
         else if (last->history_dirty) {
             rep->commits++;
-            sfz_emit(r, SF_EV_COMMIT, SIZE_MAX, path, NULL, 0);
+            sfz_emit(r, SF_EV_COMMIT, SIZE_MAX, path, r->fast ? "provisional" : NULL, 0);
             if (r->cache)
                 for (size_t u = 0; u < g->products; u++)
                     if (last->undo[u].installed && !last->undo[u].repaired)
@@ -6479,7 +6521,7 @@ static bool sfz_claim_shape(const SF_Context *ctx, const SF_Certificate *c) {
         const sfz_Record *r = sfz_previous(&c->claims, o->path);
         bool deps =
             u == g->first[o->owner] && ctx->cfg->tasks[o->owner].policy.discovery != SF_DEP_NONE;
-        if (!r || r->kind != o->kind || (r->count != 0) != deps)
+        if (!r || r->provisional || r->kind != o->kind || (r->count != 0) != deps)
             return false;
     }
     return true;
@@ -6522,12 +6564,29 @@ static void sfz_progress(void *user, const SF_Event *event) {
     e.total = p->total;
     p->observer.emit(p->observer.user, &e);
 }
+static const char *sfz_fast_problem(const SF_Request *r) {
+    if (!r->fast)
+        return NULL;
+    if (r->mode == SF_VERIFY)
+        return "verify requires E1, remove --fast";
+    if (r->mode != SF_BUILD && r->mode != SF_REBUILD && r->mode != SF_PLAN)
+        return "--fast only supports build, rebuild and plan requests";
+    if (r->cache || r->shared.directory || r->shared.scope || r->shared.read_only ||
+        r->shared.group_access)
+        return "--fast does not support local or shared caches";
+    return NULL;
+}
 static SF_Report sfz_session(const SF_Config *cfg, SF_Request request, const SF_Certificate *proof,
                              SF_Certificate **issue) {
     SF_Report rep = {.result = SF_ERROR};
     const SF_Request *r = &request;
     bool certifying = proof || issue;
     if (certifying) {
+        if (r->fast) {
+            sfz_error(r, SF_DIAG_CERTIFICATE, SIZE_MAX, NULL,
+                      "certificates require E1, disable fast mode");
+            return rep;
+        }
         if ((r->mode != SF_BUILD && r->mode != SF_PLAN) || sfz_len(r->targets) || r->provenance ||
             r->query) {
             sfz_error(r, SF_DIAG_CERTIFICATE, SIZE_MAX, NULL,
@@ -6549,6 +6608,8 @@ static SF_Report sfz_session(const SF_Config *cfg, SF_Request request, const SF_
         problem = "SF_CLEAN operates on the full inventory and does not accept targets";
     else if ((r->mode == SF_IMPACT || r->mode == SF_CONSUMERS) && !sfz_nonempty(r->query))
         problem = "SF_IMPACT and SF_CONSUMERS require a nonempty query";
+    else
+        problem = sfz_fast_problem(r);
     if (problem) {
         sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, cfg ? cfg->state : NULL, problem);
         return rep;
@@ -7234,6 +7295,7 @@ static bool sfz_provenance_json(void *user, const SF_Provenance *p) {
     printf(",\"kind\":\"%s\",\"history\":%s,\"origin\":\"%s\",\"worker\":", kinds[p->kind],
            sfz_bool(old != NULL), sources[p->origin]);
     sfz_json_string(stdout, p->worker);
+    printf(",\"provisional\":%s", sfz_bool(p->provisional));
     printf(",\"predicted_current\":%s,\"action_equal\":%s,\"result_equal\":%s,\"reason\":",
            sfz_bool(p->predicted_current), sfz_truth_json(p->action_equal),
            sfz_truth_json(p->result_equal));
@@ -7500,6 +7562,7 @@ static void sfz_help(void) {
          "  Certificate exit 0 valid, 3 stale, 1 error. Trusted producers only.\n"
          "  -jN | -j N | --jobs=N | --jobs N    -k | --keep-going    -q | --quiet\n"
          "  --stats   --explain   --cache   --json (events on stderr)\n"
+         "  --fast    Development only. Skip E1, no caches, verify or certificates.\n"
          "  --shared-cache=ABSOLUTE_DIR --cache-scope=ID [--cache-read-only]\n"
 #ifndef _WIN32
          "  --cache-group    Share new cache entries with a trusted POSIX group\n"
@@ -7599,6 +7662,8 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
             show_argv = true;
         else if (!strcmp(s, "--stats"))
             stats = true;
+        else if (!strcmp(s, "--fast"))
+            r.fast = true;
         else if (!strcmp(s, "--quiet") || !strcmp(s, "-q"))
             d.quiet = true;
         else if (!strcmp(s, "--explain"))
@@ -7682,6 +7747,15 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
             selected = true;
         }
     }
+    if (cmd <= SF_CONSUMERS)
+        r.mode = (SF_Mode)cmd;
+    if (r.fast && (cmd == CERTIFY_CMD || cmd == CHECK_CMD))
+        return sfz_usage(&d, "certificates require E1, remove --fast", commands[cmd]);
+    if (r.fast && (cmd == RECOVER_CMD || cmd == TARGETS_CMD || cmd == DB_CMD))
+        return sfz_usage(&d, "--fast is not supported by this command", commands[cmd]);
+    const char *fast_problem = sfz_fast_problem(&r);
+    if (fast_problem)
+        return sfz_usage(&d, fast_problem, NULL);
     if (r.shared.directory && !sfz_absolute(r.shared.directory))
         return sfz_usage(&d, "--shared-cache expected an absolute canonical directory",
                          r.shared.directory);
@@ -7728,8 +7802,6 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
                                    : "--keep-going");
     if (watchopts && cmd != WATCH_CMD)
         return sfz_usage(&d, "--rounds and --interval-ms are only valid with watch", commands[cmd]);
-    if (cmd <= SF_CONSUMERS)
-        r.mode = (SF_Mode)cmd;
     d.query = cmd >= SF_GRAPH && cmd <= SF_CONSUMERS;
     if (cmd == SF_IMPACT || cmd == SF_CONSUMERS) {
         if (argc - first != 1 || !*argv[first])
@@ -7822,22 +7894,24 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
             if (stats) {
                 if (d.json)
                     fprintf(stderr,
-                            "{\"schema\":3,\"event\":\"stats\",\"started\":%zu,\"reused\":%zu,"
+                            "{\"schema\":3,\"event\":\"stats\",\"fast\":%s,\"started\":%zu,"
+                            "\"reused\":%zu,"
                             "\"restored\":%zu,\"failed\":%zu,\"pending\":%zu,\"commits\":%zu,"
                             "\"shared_hits\":%zu,\"shared_misses\":%zu,\"shared_stores\":%zu,"
                             "\"shared_skipped\":%zu,\"local_dispatches\":%zu,"
                             "\"remote_dispatches\":%zu,\"remote_uncertain\":%zu,\"result\":%d}\n",
-                            report.started, report.reused, report.restored, report.failed,
-                            report.pending, report.commits, report.shared_hits,
-                            report.shared_misses, report.shared_stores, report.shared_skipped,
-                            report.local_dispatches, report.remote_dispatches,
-                            report.remote_uncertain, report.result);
+                            r.fast ? "true" : "false", report.started, report.reused,
+                            report.restored, report.failed, report.pending, report.commits,
+                            report.shared_hits, report.shared_misses, report.shared_stores,
+                            report.shared_skipped, report.local_dispatches,
+                            report.remote_dispatches, report.remote_uncertain, report.result);
                 else {
-                    fprintf(stderr,
-                            "[sf3] %zu started, %zu reused, %zu restored, %zu failed, %zu pending, "
-                            "%zu commits\n",
-                            report.started, report.reused, report.restored, report.failed,
-                            report.pending, report.commits);
+                    fprintf(
+                        stderr,
+                        "[sf3] %s%zu started, %zu reused, %zu restored, %zu failed, %zu pending, "
+                        "%zu commits\n",
+                        r.fast ? "[fast] " : "", report.started, report.reused, report.restored,
+                        report.failed, report.pending, report.commits);
                     if (r.distributed || report.remote_dispatches)
                         fprintf(stderr, "[sf3] %zu local, %zu remote, %zu unconfirmed\n",
                                 report.local_dispatches, report.remote_dispatches,
@@ -7851,7 +7925,8 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
                 }
             } else if (!d.json && !d.quiet &&
                        (r.mode == SF_BUILD || r.mode == SF_REBUILD || r.mode == SF_VERIFY)) {
-                fprintf(stderr, "[sf3] %zu reused, %zu executed, ", report.reused, report.started);
+                fprintf(stderr, "[sf3] %s%zu reused, %zu executed, ", r.fast ? "[fast] " : "",
+                        report.reused, report.started);
                 if (report.restored)
                     fprintf(stderr, "%zu restored, ", report.restored);
                 if (status && !report.failed)

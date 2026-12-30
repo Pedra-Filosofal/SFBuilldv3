@@ -22,7 +22,13 @@ Os módulos em [src/](../src/) formam o [header distribuído](../dist/sf_build_v
 
 `SF_Policy` separa descoberta, identidade da toolchain, tipo de publicação e execução. As políticas são dados por tarefa. Os observadores, opções e métricas da sessão não usam estado global mutável da biblioteca.
 
-O histórico `SF3H` versão 2 é indexado por caminho de saída. Um dicionário de caminhos ordenado é numerado na mesma ordem em que é escrito. Cada produto conserva o digest do escopo correspondente ou zero quando não vinculado. Há um núcleo de evidências e inventário, uma extensão opcional de diagnóstico `SFD1` com até 1.000.000 de bytes e um checksum BLAKE2b-256 sobre o corpo. O limite padrão é 64 MiB. O checksum detecta danos acidentais. Estado e cache exigem um diretório confiável. Um histórico danificado é recusado antes de autorizar reuso ou limpeza. Para recuperar, preserve o diretório para diagnóstico e reconstrua em um workspace novo.
+Com `SF_Request.fast`, o motor preserva E0, descoberta de dependências, lock, validação das saídas temporárias, confirmação remota, cancelamento e restauração em caso de erro. Dispensa a coleta de estabilidade física das raízes de busca e a rodada E1. Uma execução rápida marca todas as saídas da tarefa como provisórias e descarta os detalhes de diagnóstico da execução anterior. O reuso preserva a marca de cada produto. Assim, um commit parcial mantém a distinção entre as execuções mesmo quando há tarefas fora da demanda.
+
+O modo rápido não emite `SF_EV_ACCEPT`. O evento `SF_EV_COMMIT` informa `provisional`. O modo normal trata uma saída provisória como `SF_PROVISIONAL`, ignora suas descobertas anteriores e exige nova execução ou importação validada em E1. A emissão de certificados exige evidências aceitas para todo o grafo. A conferência de um certificado existente continua independente do histórico local.
+
+O histórico `SF3H` é indexado por caminho de saída. Quando há produtos provisórios, a versão 3 grava um campo obrigatório de 32 bits por produto logo após o tipo (0 aceito, 1 provisório). Os demais históricos são gravados na versão 2. Leitores anteriores recusam a versão 3. A marca fica fora da extensão opcional de diagnóstico `SFD1` e o formato de certificado `SF3C` recusa registros provisórios.
+
+Um dicionário de caminhos ordenado é numerado na mesma ordem em que é escrito. Cada produto conserva o digest do escopo correspondente ou zero quando não vinculado. Há um núcleo de evidências e inventário, até 1.000.000 de bytes de diagnóstico e um checksum BLAKE2b-256 sobre o corpo. O limite padrão é 64 MiB. O checksum detecta danos acidentais. Estado e cache exigem um diretório confiável. Um histórico danificado é recusado antes de autorizar reuso ou limpeza. Para recuperar, preserve o diretório para diagnóstico e reconstrua em um workspace novo.
 
 ## Limites e premissas
 

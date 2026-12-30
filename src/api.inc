@@ -27,7 +27,8 @@ typedef enum {
     SF_BLOCKED,
     SF_INCOMPLETE,
     SF_UNSTABLE,
-    SF_UNCONFIRMED
+    SF_UNCONFIRMED,
+    SF_PROVISIONAL
 } SF_Reason;
 typedef struct {
     unsigned char bytes[32];
@@ -200,6 +201,7 @@ typedef struct {
     size_t discovered_count;
     SF_Truth action_equal, result_equal;
     bool predicted_current, incidences_current;
+    bool provisional; /* Historical product was built without E1. */
     SF_Origin origin; /* last accepted production or import */
     const char *worker;
     const SF_Explanation *explanation;
@@ -260,6 +262,7 @@ typedef struct {
     bool explain;
     SF_ProvenanceVisitor provenance; /* SF_PLAN only. False aborts the query. */
     void *provenance_user;
+    bool fast; /* Development only. Skip E1 and allow provisional reuse in build/rebuild/plan. */
 } SF_Request;
 typedef struct {
     SF_Result result;

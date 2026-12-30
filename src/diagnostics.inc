@@ -131,7 +131,7 @@ static void sfz_explain_action(const SF_Context *c, const SF_ObsEpoch *e, const 
         }
         return;
     }
-    if (d->reason == SF_FORCED || d->reason == SF_COLD)
+    if (d->reason == SF_FORCED || d->reason == SF_COLD || d->reason == SF_PROVISIONAL)
         return;
     for (size_t u = g->first[i]; u < g->first[i + 1]; u++) {
         const sfz_Record *r = x->rows + u, *prior = sfz_previous(c->history, r->path);
@@ -222,9 +222,9 @@ static bool sfz_describe(const SF_Context *c, const SF_ObsEpoch *e, SF_Execution
     if (!r->provenance)
         return true;
     const sfz_Detail *detail = old ? old->detail : NULL;
-    bool current = old && row->evidence.complete &&
-                   sfz_equal(old->evidence.action, row->evidence.action) &&
-                   sfz_scope_matches(old, e->scope) && why.reason != SF_FORCED;
+    bool current =
+        old && row->evidence.complete && sfz_equal(old->evidence.action, row->evidence.action) &&
+        sfz_scope_matches(old, e->scope) && why.reason != SF_FORCED && why.reason != SF_PROVISIONAL;
     for (size_t u = base; u < g->first[i + 1]; u++) {
         const sfz_Record *product = x->rows + u, *prior = sfz_previous(c->history, product->path);
         const SF_Evidence *v = &product->evidence;
@@ -248,6 +248,7 @@ static bool sfz_describe(const SF_Context *c, const SF_ObsEpoch *e, SF_Execution
                     : SF_UNKNOWN,
             .predicted_current = why.result == SF_REUSED,
             .incidences_current = same_task && current,
+            .provisional = prior && prior->provisional,
             .origin = same_task && detail ? detail->origin : SF_ORIGIN_UNKNOWN,
             .worker = same_task && detail ? detail->worker : NULL,
             .explanation = d,

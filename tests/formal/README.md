@@ -4,7 +4,7 @@ O modelo descreve quais informações bastam para responder a cada pergunta do m
 
 ## Escopo e critério
 
-Priorizamos propriedades que permitem um modelo independente e uma comparação barata com o código de produção. Cada linha identifica a pergunta, as hipóteses e o alcance da evidência. Os **49.368 casos em 20 famílias** medem o domínio executado. A quantidade de casos não determina uma porcentagem do motor provada.
+Priorizamos propriedades que permitem um modelo independente e uma comparação barata com o código de produção. Cada linha identifica a pergunta, as hipóteses e o alcance da evidência. Os **49.400 casos em 20 famílias** medem o domínio executado. A quantidade de casos não determina uma porcentagem do motor provada.
 
 | Evidência | Alcance |
 |---|---|
@@ -34,12 +34,12 @@ Em [Composition.lean](Composition.lean), uma regra tem uma chave, uma receita, u
 | Distribuição | `pick_sound` | `worker` · 392 estados de dois workers, 1 a 4 slots por worker, todas as ocupações válidas e ambos os desempates. 🔵 Três workers, 1 a 4 slots, toda ocupação válida e três rotações. |
 | Publicação | `rollback_pair`, `publish_pair` | `publication` · 32 combinações de presença anterior, instalação e confirmação, com dois arquivos reais. Compara o conteúdo final ou a ausência de cada um. |
 | Cache compartilhado | `imported_requires_both`, `no_export`, `bound_scope` | `cache` · 512 combinações de elegibilidade, recibo, leitura e igualdade das chaves em E1, incluindo estados sintéticos. `scope` · 9 pares de escopos. |
-| Persistência | `merge_assoc`, `retained` | `history` · 64 combinações de inventário anterior e atualização parcial para três nomes fora de ordem. Grava e relê SF3H, verifica tipos, escopos e referências repetidas. |
+| Persistência | `merge_assoc`, `retained` | `history` · 64 combinações de inventário anterior e atualização parcial para três nomes fora de ordem. Grava e relê SF3H, verifica tipos, escopos, marcas provisórias e referências repetidas. |
 | Certificados | `claims_exact` | `claim` · 128 formas de vínculo, cardinalidade, descoberta e tipos de duas saídas. A família `session` também emite, salva, carrega e confere SF3C após remover o histórico. |
 | Diagnóstico | `group_repair`, `group_append`, `group_reusable`, `group_repairable` | `diagnosis` · 25 pares. `group` · 625 quartetos. Compara o motivo do grupo e o caminho da primeira saída reparável. Uma ação incompatível ou histórico ausente veta o reparo. |
 | Consultas de impacto | `reach_exact`, `impact_exact`, `impact_empty` | `impact` · 8.192 casos. Oito DAGs crescentes de três tarefas, oito seleções de alvos, oito máscaras de dependência direta, oito de descoberta sem histórico, consultas diretas e transitivas. Compara os eventos ausente, possível e confirmado. |
 | Campo binário | `wire_roundtrip` | `wire` · 300 arquivos com 12 valores, cinco alinhamentos em torno de 4 KiB e zero a quatro bytes disponíveis. 🔵 Leitor de 32 bits, rejeição de truncamento e domínio do escritor em buffer. |
-| Sessão | `clean_preserves`, `commit_sound` | `clean` · 9 pares de arquivos ausentes, íntegros ou modificados. `session` · 32 execuções com duas saídas, mudanças em E1, cancelamento e ticket antes do commit. |
+| Sessão | `clean_preserves`, `commit_sound`, `checkpoint_trusted` | `clean` · 9 pares de arquivos ausentes, íntegros ou modificados. `session` · 64 execuções nos modos normal e rápido com duas saídas, mudanças após execução, cancelamento e ticket antes do commit. Compara aceitação, marca provisória, produtos, histórico e verificação independente do certificado anterior. |
 | Tradução nativa | `link_order`, `explicit_archive` | `native` · 864 combinações de driver, alvo, modo de arquivo, bibliotecas, ordem de objetos e caminhos de busca. Confere aceitação, grafo gerado, ordem dos argumentos, descoberta, publicação e recompilação forçada. ⚪ Gramáticas de depfiles, MSVC JSON e CLI. |
 
 ## Como a evidência é produzida

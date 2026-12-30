@@ -132,10 +132,12 @@ def cleanCase (n : Nat) :=
 
 def sessionCase (n : Nat) :=
   let member := fun i => (⟨true,true,(bit n 0).toNat,(bit n i).toNat⟩,good.2)
-  let accepted := accept true true true [member 1, member 2]
-  let saved := commit accepted (bit n 3) (bit n 4)
-  let value := (settle (some 1) (some 2) saved).getD 0
-  bits [accepted, saved, saved, !saved] + 16*value + 64*value
+  let fast := bit n 5
+  let accepted := !fast && accept true true true [member 1, member 2]
+  let (saved, provisional) := checkpoint fast accepted (bit n 3) (bit n 4)
+  let value := fun i => (settle (some 1) (some (if bit n i then 1 else 2)) saved).getD 0
+  let checked := value 1 == 1 && value 2 == 1
+  bits [accepted, saved, saved, checked] + 16*value 1 + 64*value 2 + 256*provisional.toNat
 
 def releaseCase (n : Nat) :=
   let keep := retainStage (bit n 0) (bit n 1)
@@ -166,7 +168,7 @@ def main : IO Unit := do
   emit "claim" 128 claimCase
   emit "diagnosis" 25 diagnosisCase
   emit "clean" 9 cleanCase
-  emit "session" 32 sessionCase
+  emit "session" 64 sessionCase
   emit "release" 16 releaseCase
   emit "host" 256 hostCase
   emit "group" 625 groupCase

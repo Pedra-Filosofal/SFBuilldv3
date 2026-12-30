@@ -151,7 +151,7 @@ static bool sfz_run_rounds(const SF_Context *ctx, const char *path, size_t cap, 
             else
                 ok = sfz_execute(ctx, &e, x, cap, rep);
         }
-        if (ok && (!readonly || (ctx->certifying && !rep->pending)))
+        if (ok && !r->fast && (!readonly || (ctx->certifying && !rep->pending)))
             ok = sfz_accept_round(ctx, &e, x);
         sfz_epoch_free(&e);
     }
@@ -168,15 +168,16 @@ static bool sfz_run_rounds(const SF_Context *ctx, const char *path, size_t cap, 
         }
     }
     SF_Execution *last = rounds + count - 1;
+    if (ok && !readonly && (last->changed || r->fast) &&
+        (sfz_cancelled(r) || !sfz_fenced(ctx->guard)))
+        ok = sfz_error(r, SF_DIAG_ACCEPTANCE, SIZE_MAX, path, "commit cancelled or fenced");
     if (ok && !readonly && last->changed) {
-        if (sfz_cancelled(r) || !sfz_fenced(ctx->guard))
-            ok = sfz_error(r, SF_DIAG_ACCEPTANCE, SIZE_MAX, path, "commit cancelled or fenced");
-        else if (last->history_dirty &&
-                 !sfz_save_records(path, ctx->history, last->rows, g->products, NULL))
+        if (last->history_dirty &&
+            !sfz_save_records(path, ctx->history, last->rows, g->products, NULL))
             ok = sfz_error(r, SF_DIAG_CHECKPOINT, SIZE_MAX, path, "checkpoint publication failed");
         else if (last->history_dirty) {
             rep->commits++;
-            sfz_emit(r, SF_EV_COMMIT, SIZE_MAX, path, NULL, 0);
+            sfz_emit(r, SF_EV_COMMIT, SIZE_MAX, path, r->fast ? "provisional" : NULL, 0);
             if (r->cache)
                 for (size_t u = 0; u < g->products; u++)
                     if (last->undo[u].installed && !last->undo[u].repaired)
@@ -209,7 +210,7 @@ static bool sfz_claim_shape(const SF_Context *ctx, const SF_Certificate *c) {
         const sfz_Record *r = sfz_previous(&c->claims, o->path);
         bool deps =
             u == g->first[o->owner] && ctx->cfg->tasks[o->owner].policy.discovery != SF_DEP_NONE;
-        if (!r || r->kind != o->kind || (r->count != 0) != deps)
+        if (!r || r->provisional || r->kind != o->kind || (r->count != 0) != deps)
             return false;
     }
     return true;
@@ -252,12 +253,29 @@ static void sfz_progress(void *user, const SF_Event *event) {
     e.total = p->total;
     p->observer.emit(p->observer.user, &e);
 }
+static const char *sfz_fast_problem(const SF_Request *r) {
+    if (!r->fast)
+        return NULL;
+    if (r->mode == SF_VERIFY)
+        return "verify requires E1, remove --fast";
+    if (r->mode != SF_BUILD && r->mode != SF_REBUILD && r->mode != SF_PLAN)
+        return "--fast only supports build, rebuild and plan requests";
+    if (r->cache || r->shared.directory || r->shared.scope || r->shared.read_only ||
+        r->shared.group_access)
+        return "--fast does not support local or shared caches";
+    return NULL;
+}
 static SF_Report sfz_session(const SF_Config *cfg, SF_Request request, const SF_Certificate *proof,
                              SF_Certificate **issue) {
     SF_Report rep = {.result = SF_ERROR};
     const SF_Request *r = &request;
     bool certifying = proof || issue;
     if (certifying) {
+        if (r->fast) {
+            sfz_error(r, SF_DIAG_CERTIFICATE, SIZE_MAX, NULL,
+                      "certificates require E1, disable fast mode");
+            return rep;
+        }
         if ((r->mode != SF_BUILD && r->mode != SF_PLAN) || sfz_len(r->targets) || r->provenance ||
             r->query) {
             sfz_error(r, SF_DIAG_CERTIFICATE, SIZE_MAX, NULL,
@@ -279,6 +297,8 @@ static SF_Report sfz_session(const SF_Config *cfg, SF_Request request, const SF_
         problem = "SF_CLEAN operates on the full inventory and does not accept targets";
     else if ((r->mode == SF_IMPACT || r->mode == SF_CONSUMERS) && !sfz_nonempty(r->query))
         problem = "SF_IMPACT and SF_CONSUMERS require a nonempty query";
+    else
+        problem = sfz_fast_problem(r);
     if (problem) {
         sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, cfg ? cfg->state : NULL, problem);
         return rep;
