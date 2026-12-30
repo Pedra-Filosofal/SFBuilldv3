@@ -413,7 +413,7 @@ static bool sfz_native_scan(SF_Arena *a, SF_Native *pr, size_t *count, const SF_
     return true;
 }
 static bool sfz_native_init(sfz_Project *p, const SF_Native *pr, const SF_Request *r) {
-    size_t n;
+    size_t n = 0;
     if (!sfz_native_check(pr, r, &n))
         return false;
     SF_Native scanned = *pr;
