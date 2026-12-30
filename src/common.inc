@@ -1,3 +1,4 @@
+#include <stdarg.h>
 #define SFZ_MAX 1000000u
 static size_t sfz_len(const char *const *v) {
     size_t n = 0;
@@ -40,6 +41,21 @@ static bool sfz_error(const SF_Request *r, SF_Diagnostic diagnostic, size_t i, c
         r->observer.emit(r->observer.user, &e);
     }
     return false;
+}
+/* The observer borrows the diagnostic only for the duration of the callback. */
+static bool sfz_declaration(const SF_Request *r, size_t task, const char *path, const char *fmt,
+                            ...) {
+    if (!r->observer.emit)
+        return false;
+    char detail[384];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(detail, sizeof detail, fmt, args);
+    va_end(args);
+    return sfz_error(r, SF_DIAG_DECLARATION, task, path, detail);
+}
+static const char *sfz_value_text(const char *s) {
+    return !s ? "NULL" : !*s ? "empty string" : s;
 }
 static SF_Digest sfz_end(sf_priv_Hash *h) {
     SF_Digest d;

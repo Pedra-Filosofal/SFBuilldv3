@@ -19,8 +19,8 @@ Na raiz do repositório, use GCC ou Clang em Linux ou macOS.
 cd examples/hello
 cc -std=c11 -O2 -I../../dist build.c -o build
 ./build plan
-./build run -j4 --stats
-./build --stats
+./build run --jobs 4
+./build
 ./build impact -- src/greeting.h
 ./build verify
 ./build clean
@@ -31,11 +31,11 @@ No PowerShell com MinGW, use o mesmo exemplo.
 ```powershell
 Set-Location examples/hello
 gcc -std=c11 -O2 -I../../dist build.c -o build.exe
-.\build.exe run --stats
-.\build.exe --stats
+.\build.exe run --jobs 4
+.\build.exe
 ```
 
-A primeira execução deve exibir `Olá, SFBuild V3!`. A segunda deve reutilizar as três tarefas.
+A primeira execução deve exibir `Olá, SFBuild V3!`. A segunda deve informar `[sf3] 3 reused, 0 executed, 0 failed`.
 
 ## Usar em outro projeto
 
@@ -78,9 +78,19 @@ Compile a receita com `cc -std=c11 -O2 build.c -o build`. Declare `SF_BUILD_IMPL
 | `targets`, `compdb` | Emitem os caminhos ou a base de comandos de compilação |
 | `graph`, `impact -- caminho`, `consumers -- caminho` | Emitem JSON Lines. Uma descoberta ainda sem evidência válida gera impacto possível |
 
-O perfil padrão usa `.sf-v3/app` para o estado em Linux e `.sf-v3/app.obj` para os objetos. Os perfis `debug`, `release`, `size` e `sanitize` têm caminhos próprios. Exemplos de opções são `--profile=debug`, `-j4`, `-k`, `--cache`, `--explain`, `--json`, `-q` e `--stats`. Os eventos de `--json` vão para stderr. Diagnósticos de ferramentas externas também podem aparecer nesse fluxo. Para um consumidor estruturado use `SF_Observer`. O plano e as consultas leem um snapshot sem lock e pressupõem estabilidade durante a consulta.
+O perfil padrão usa `.sf-v3/app` para o estado em Linux e `.sf-v3/app.obj` para os objetos. Os perfis `debug`, `release`, `size` e `sanitize` têm caminhos próprios. O plano e as consultas leem um snapshot sem lock e pressupõem estabilidade durante a consulta.
 
 Um certificado registra as condições de reuso para um diretório de trabalho confiável. Não tem assinatura digital. Use `certify` após um build aceito e `check-certificate` para conferir os produtos mesmo sem o histórico local.
+
+## Progresso e diagnóstico
+
+`--jobs 4`, `--jobs=4`, `-j 4` e `-j4` limitam a execução a quatro tarefas simultâneas. O valor aceito vai de 1 a 1.000.000. Use `--` antes dos argumentos de um programa, como em `./build run --jobs 4 -- --jobs 2`.
+
+O indicador `[k/n]` conta decisões na ordem do escalonador. O total inclui os produtores dos alvos solicitados. Uma tarefa com várias saídas conta uma vez. O reuso avança o contador mesmo quando sua linha está oculta. Use `--explain` para ver essas decisões. Cada rodada de `watch` e cada passagem de `verify` reinicia o progresso.
+
+O resumo do build vai para `stderr`. `executed` conta os comandos iniciados, inclusive os que falharam. `restored` aparece quando o motor recupera produtos do cache. `--stats` substitui o resumo pelas métricas detalhadas. `-q` oculta o progresso e o resumo padrão, preservando avisos e erros.
+
+Com `--json`, os eventos incluem `total`. Os eventos `plan`, `start`, `reuse` e `restore` de uma tarefa também incluem `current`. Erros de uso retornam código 2 e indicam a opção ou combinação recusada. Ferramentas externas também podem escrever em `stderr`. Para receber apenas eventos do motor, use [SF_Observer](docs/receitas.md#diagnósticos-na-api-c).
 
 ## Desenvolvimento
 

@@ -179,7 +179,7 @@ static void remote(void) {
     found = false;
     assert(sf_build(&c, r).result == SF_ERROR && found);
     t.argv = SF_ARGS("-s", "{out}");
-    assert(!sfz_recipe(&t, 1));
+    assert(!sfz_recipe(&t, 1, &r, 0, t.output));
     for (int i = 0; i < 2; i++) {
         char *cwd = sf_cwd();
         put("ticket", "");

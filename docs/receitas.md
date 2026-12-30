@@ -94,6 +94,18 @@ O aplicativo imprime `42`. O primeiro build executa cinco tarefas. O seguinte re
 - O leitor de depfiles aceita espaços e `#` escapados, `\\` e `\:`. No POSIX, dois-pontos e barra invertida podem fazer parte do nome. No Windows, os separadores são normalizados para `/` e a unidade é preservada.
 - A execução por SSH exige um shell remoto compatível com a sintaxe POSIX. O adaptador recusa um nome de executável remoto iniciado por hífen. Para um arquivo local ao diretório remoto, use um caminho explícito como `./-tool`. Falhas na descoberta identificam a ferramenta ou o cliente SSH correspondente.
 
+## Diagnósticos na API C
+
+Configure `SF_Request.observer` para receber as recusas de declaração. Em `SF_EV_ERROR` com `diagnostic == SF_DIAG_DECLARATION`, consulte `message`, `path` e `task`. O índice começa em zero. Antes da tradução de um alvo nativo, `task` vale `SIZE_MAX` e a mensagem identifica o campo da declaração. Copie os textos durante o callback se precisar consultá-los depois.
+
+```text
+projection_count expected 2 (one per input), got 1
+argv[2] duplicate output placeholder for slot 0, expected exactly one
+targets[0].units[0].object expected a canonical relative path, got ../obj
+```
+
+`SF_Event.total` informa quantas tarefas foram selecionadas na passagem atual. Vale zero antes da seleção e durante a limpeza. Para mostrar progresso, conte um evento `SF_EV_PLAN`, `SF_EV_START`, `SF_EV_REUSE` ou `SF_EV_RESTORE` por tarefa. `task` identifica a declaração e pode diferir da ordem de execução. Para explicar uma decisão de reuso ou recompilação, habilite `SF_Request.explain` e leia `SF_EV_EXPLAIN`.
+
 ## Recuperação remota
 
 Cada worker precisa enxergar o mesmo diretório de trabalho e usar ferramentas e ambiente equivalentes. Use `--executor-id` para identificar o conjunto. Por exemplo, `./build distributed --worker=local,2 --worker=builder,4 --executor-id=dev` oferece dois slots locais e quatro via SSH.

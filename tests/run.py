@@ -54,6 +54,69 @@ def result(d, name="app"):
     return sp.run([d / name], cwd=d, capture_output=True, timeout=4).returncode
 
 
+def cli_feedback(base):
+    d = workspace(base, "feedback")
+    main = d / "src/main.c"
+    main.write_text("int main(int argc, char **argv){(void)argv;return argc-1;}\n")
+    assert "--jobs N" in build(d, "--help").stdout
+    for args, expected in [
+        (["--jobs"], "missing value"),
+        (["--jobs", "0"], "1..1000000"),
+        (["-j", "-2"], "1..1000000"),
+        (["--jobs=1000001"], "1..1000000"),
+        (["--driver=unknown"], "gnu, msvc or clang-cl"),
+        (["--rounds=0"], "--rounds"),
+        (["--interval-ms=-2"], "--interval-ms"),
+        (["--interval-ms=50"], "watch"),
+        (["--bad=private"], "unknown option"),
+        (["buid"], "unknown command"),
+        (["build", "app"], "after --"),
+        (["--cache-read-only"], "--shared-cache"),
+        (["--shared-cache=relative"], "absolute"),
+        (["--confirm-stopped=ticket"], "recover"),
+        (["recover", "--stats"], "--stats"),
+        (["distributed"], "--worker"),
+        (["--worker=local,1"], "--executor-id"),
+        (["--worker=local,0", "--executor-id=dev"], "slots"),
+        (["--worker=local", "--executor-id=dev"], "HOST,SLOTS"),
+        (["--show-argv"], "provenance"),
+        (["certify"], "exactly one path"),
+        (["impact"], "one nonempty path"),
+        (["clean", "--", "app"], "does not accept targets"),
+        (["--profile=fast"], "--profile"),
+        (["--driver=msvc", "--profile=sanitize"], "requires --driver=gnu"),
+    ]:
+        err = build(d, *args, code=2)
+        assert not err.stdout and expected in err.stderr and "private" not in err.stderr, err
+    err = json.loads(build(d, "--driver=bad", "--json", code=2).stderr)
+    assert err["event"] == "error" and err["code"] == 2 and "--driver" in err["detail"]
+    assert not (d / ".sf-v3").exists()
+    first = build(d, "--jobs", "2", "--cache")
+    assert not first.stdout and "[1/2] start" in first.stderr and "[2/2] start" in first.stderr
+    assert first.stderr.endswith("0 reused, 2 executed, 0 failed\n")
+    for opts in (["--jobs=2"], ["-j2"], ["-j", "2"]):
+        assert build(d, *opts).stderr.strip() == "[sf3] 2 reused, 0 executed, 0 failed"
+    assert not build(d, "-q").stderr
+    detailed = build(d, "--stats").stderr
+    assert "started" in detailed and "executed" not in detailed
+    obj, app = map(json.loads, build(d, "targets").stdout.splitlines())
+    plan = build(d, "plan", "--", obj)
+    assert "[1/1] plan" in plan.stderr and "executed" not in plan.stderr
+    assert not build(d, "graph").stderr
+    assert not build(d, "provenance").stderr
+    assert not build(d, "run", "-q", "--", "--jobs", "0", code=2).stderr
+    (d / app).unlink()
+    repair = build(d, "--cache").stderr
+    assert "[2/2] restore" in repair and "1 reused, 0 executed, 1 restored, 0 failed" in repair
+    for cmd in (["verify"], ["watch", "--rounds=2", "--interval-ms=1"]):
+        events = [json.loads(row) for row in build(d, *cmd, "--json").stderr.splitlines()]
+        assert all(e["total"] == 2 for e in events)
+        assert [e["current"] for e in events if "current" in e] == [1, 2, 1, 2]
+    main.write_text("#error invalid\n")
+    assert build(d, code=1).stderr.endswith("1 failed\n")
+    print("CLI: usage, jobs, task progress, quiet, stats, restoration and failures OK")
+
+
 def regression(base):
     cold = workspace(base, "cold-verify")
     (cold / "src/main.c").write_text("int main(void){return 0;}\n")
@@ -843,6 +906,7 @@ if __name__ == "__main__":
         for opts in [[], ["-DOLD_UDATA"]]:
             run([*cc, *flags, *opts, ROOT/"tests/platform/kqueue_sim.c", "-o", work/"kqueue"], ROOT)
             print(run([work/"kqueue"],work).stdout, end="")
+        cli_feedback(work)
         certificates(work)
         remote_cli(work)
         msvc_fixture(work)

@@ -1,15 +1,22 @@
 /* Optional presentation layer. No command-line state escapes this call. */
 typedef struct {
     bool json, explain, quiet, query;
+    size_t position;
 } sfz_Display;
 static void sfz_display(void *user, const SF_Event *e) {
-    const sfz_Display *d = user;
+    sfz_Display *d = user;
     static const char *const names[] = {"plan",     "start",      "finish",   "reuse",    "restore",
                                         "accept",   "commit",     "remove",   "error",    "product",
                                         "input",    "discovered", "affected", "possible", "warning",
                                         "dispatch", "ticket",     "explain"};
     const char *name = names[e->kind];
     bool warning = e->kind == SF_EV_ERROR || e->kind == SF_EV_WARNING;
+    /* Advance once per decision, including hidden cache hits. Verify has two passes. */
+    bool step = e->total && e->task != SIZE_MAX &&
+                (e->kind == SF_EV_START || e->kind == SF_EV_PLAN || e->kind == SF_EV_REUSE ||
+                 e->kind == SF_EV_RESTORE);
+    if (step)
+        d->position = d->position == e->total ? 1 : d->position + 1;
     if (d->json || (d->query && !warning)) {
         FILE *f = d->query && !warning ? stdout : stderr;
         fprintf(f, "{\"schema\":3,\"event\":\"%s\",\"task\":", name);
@@ -17,6 +24,9 @@ static void sfz_display(void *user, const SF_Event *e) {
             fputs("null", f);
         else
             fprintf(f, "%zu", e->task);
+        fprintf(f, ",\"total\":%zu", e->total);
+        if (step)
+            fprintf(f, ",\"current\":%zu", d->position);
         fputs(",\"path\":", f);
         sfz_json_string(f, e->path);
         fputs(",\"detail\":", f);
@@ -29,9 +39,14 @@ static void sfz_display(void *user, const SF_Event *e) {
     } else if (warning ||
                (!d->quiet && (d->explain || e->kind == SF_EV_START || e->kind == SF_EV_PLAN ||
                               e->kind == SF_EV_RESTORE || e->kind == SF_EV_REMOVE))) {
-        fprintf(stderr, "[sf3] %s", name);
+        fputs("[sf3] ", stderr);
+        if (step)
+            fprintf(stderr, "[%zu/%zu] ", d->position, e->total);
+        fputs(name, stderr);
         if (e->diagnostic != SF_DIAG_NONE)
             fprintf(stderr, " [%s]", sf_diagnostic(e->diagnostic));
+        if (e->diagnostic == SF_DIAG_DECLARATION && e->task != SIZE_MAX)
+            fprintf(stderr, " task %zu", e->task);
         if (e->path)
             fprintf(stderr, " %s", e->path);
         if (e->message)
@@ -48,6 +63,20 @@ static void sfz_display(void *user, const SF_Event *e) {
             fprintf(stderr, " exit=%d", e->code);
         fputc('\n', stderr);
     }
+}
+static int sfz_usage(sfz_Display *display, const char *message, const char *value) {
+    char detail[512];
+    if (value)
+        snprintf(detail, sizeof detail, "%s, got '%.128s'. See --help", message, value);
+    else
+        snprintf(detail, sizeof detail, "%s. See --help", message);
+    const SF_Event e = {.kind = SF_EV_ERROR,
+                        .task = SIZE_MAX,
+                        .diagnostic = SF_DIAG_DECLARATION,
+                        .message = detail,
+                        .code = 2};
+    sfz_display(display, &e);
+    return 2;
 }
 static bool sfz_positive(const char *s, size_t *out) {
     if (!s || !*s)
@@ -143,7 +172,7 @@ static void sfz_help(void) {
          "build why [options] [-- products...]\n"
          "build certify|check-certificate [options] -- FILE.sf3c\n"
          "  Certificate exit 0 valid, 3 stale, 1 error. Trusted producers only.\n"
-         "  -jN | -j N | --jobs=N    -k | --keep-going    -q | --quiet\n"
+         "  -jN | -j N | --jobs=N | --jobs N    -k | --keep-going    -q | --quiet\n"
          "  --stats   --explain   --cache   --json (events on stderr)\n"
          "  --shared-cache=ABSOLUTE_DIR --cache-scope=ID [--cache-read-only]\n"
 #ifndef _WIN32
@@ -174,7 +203,8 @@ static bool sfz_cli_stopped(void *user, const char *ticket) {
     sfz_emit(c->request, SF_EV_TICKET, SIZE_MAX, ticket, confirmed ? "confirmed" : "pending", 0);
     return confirmed;
 }
-static bool sfz_cli_workers(sfz_Arena *a, SF_Distributed *pool, int argc, char **argv) {
+static int sfz_cli_workers(sfz_Arena *a, SF_Distributed *pool, int argc, char **argv,
+                           sfz_Display *d) {
     SF_Worker *ws = sfz_alloc(a, pool->n * sizeof *ws, _Alignof(SF_Worker));
     pool->workers = ws;
     size_t at = 0;
@@ -183,14 +213,16 @@ static bool sfz_cli_workers(sfz_Arena *a, SF_Distributed *pool, int argc, char *
             continue;
         char *host = sfz_arena_string(a, argv[i] + 9, "");
         char *comma = strchr(host, ',');
-        if (!comma || !sfz_positive(comma + 1, &ws[at].slots))
-            return false;
+        if (!comma)
+            return sfz_usage(d, "--worker expected HOST,SLOTS", host);
+        if (!sfz_positive(comma + 1, &ws[at].slots))
+            return sfz_usage(d, "--worker expected 1..1000000 slots", comma + 1);
         *comma = 0;
         if (!sfz_host(host))
-            return false;
+            return sfz_usage(d, "--worker expected a valid SSH host or local", host);
         ws[at++].host = strcmp(host, "local") ? host : NULL;
     }
-    return at == pool->n;
+    return 0;
 }
 int sf_project_main(int argc, char **argv, SF_Project p) {
     static const char *const commands[] = {
@@ -215,6 +247,10 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
     SF_Distributed pool = {0};
     bool confirming = false, show_argv = false;
     sfz_Display d = {0};
+    /* Usage errors also honor --json after an invalid option, but never after --. */
+    for (int i = 1; i < argc && strcmp(argv[i], "--"); i++)
+        if (!strcmp(argv[i], "--json"))
+            d.json = true;
     bool selected = false, stats = false, watchopts = false;
     const char *profile = "default";
     for (int i = 1; i < argc; i++) {
@@ -232,7 +268,7 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
             return 0;
         }
         if (!strcmp(s, "--json"))
-            d.json = true;
+            continue;
         else if (!strcmp(s, "--show-argv"))
             show_argv = true;
         else if (!strcmp(s, "--stats"))
@@ -245,7 +281,7 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
             r.cache = true;
         else if (!strncmp(s, "--worker=", 9)) {
             if (++pool.n > 1024)
-                goto invalid;
+                return sfz_usage(&d, "--worker accepts at most 1024 workers", NULL);
         } else if (!strncmp(s, "--executor-id=", 14))
             pool.identity = s + 14;
         else if (!strncmp(s, "--ssh=", 6))
@@ -256,6 +292,9 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
             pool.workspace = s + 12;
         else if (!strncmp(s, "--confirm-stopped=", 18) && s[18])
             confirming = true;
+        else if (!strcmp(s, "--confirm-stopped=") || !strcmp(s, "--cc=") ||
+                 !strcmp(s, "--toolchain-id=") || !strcmp(s, "--linker="))
+            return sfz_usage(&d, "expected a nonempty option value", s);
         else if (!strncmp(s, "--cc=", 5) && s[5])
             p.cc = s + 5;
         else if (!strncmp(s, "--linker=", 9) && s[9])
@@ -270,7 +309,7 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
             else if (!strcmp(s + 9, "clang-cl"))
                 p.toolchain.driver = SF_DRIVER_CLANG_CL;
             else
-                goto invalid;
+                return sfz_usage(&d, "--driver expected gnu, msvc or clang-cl", s + 9);
         } else if (!strncmp(s, "--shared-cache=", 15))
             r.shared.directory = s + 15;
         else if (!strncmp(s, "--cache-scope=", 14))
@@ -287,54 +326,93 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
             profile = s + 10;
         else if (!strncmp(s, "--rounds=", 9) || !strncmp(s, "--interval-ms=", 14)) {
             watchopts = true;
-            if (s[2] == 'r' ? !sfz_positive(s + 9, &rounds) : !sfz_positive(s + 14, &interval))
-                goto invalid;
-        } else if (!strncmp(s, "-j", 2) || !strncmp(s, "--jobs=", 7)) {
-            const char *v = s[1] == 'j' ? s + 2 : s + 7;
-            if (!strcmp(s, "-j") && i + 1 < argc)
-                v = argv[++i];
+            if (s[2] == 'r') {
+                if (!sfz_positive(s + 9, &rounds))
+                    return sfz_usage(&d, "--rounds expected 1..1000000", s + 9);
+            } else if (!sfz_positive(s + 14, &interval))
+                return sfz_usage(&d, "--interval-ms expected 1..1000000", s + 14);
+        } else if (!strncmp(s, "-j", 2) || !strncmp(s, "--jobs=", 7) || !strcmp(s, "--jobs")) {
+            bool separate = !strcmp(s, "-j") || !strcmp(s, "--jobs");
+            if (separate && (i + 1 == argc || !strcmp(argv[i + 1], "--")))
+                return sfz_usage(&d, "missing value for --jobs (-j), expected 1..1000000", NULL);
+            const char *v = separate ? argv[++i] : s + (s[1] == 'j' ? 2 : 7);
             if (!sfz_positive(v, &r.jobs))
-                goto invalid;
+                return sfz_usage(&d, "--jobs (-j) expected an integer in 1..1000000", v);
         } else {
+            if (s[0] == '-') {
+                char option[96];
+                snprintf(option, sizeof option, "%.95s", s);
+                option[strcspn(option, "=")] = 0;
+                return sfz_usage(&d, "unknown option", option);
+            }
             if (selected)
-                goto invalid;
+                return sfz_usage(
+                    &d, "unexpected argument, put targets or program arguments after --", s);
             for (cmd = 0; cmd < sizeof commands / sizeof *commands; cmd++)
                 if (!strcmp(s, commands[cmd]))
                     break;
             if (cmd == sizeof commands / sizeof *commands)
-                goto invalid;
+                return sfz_usage(&d, "unknown command", s);
             selected = true;
         }
     }
-    if (r.shared.directory ? (!sfz_absolute(r.shared.directory) || !sfz_nonempty(r.shared.scope))
-                           : (r.shared.scope || r.shared.read_only || r.shared.group_access))
-        goto invalid;
-    if ((confirming && cmd != RECOVER_CMD) ||
-        (cmd == RECOVER_CMD &&
-         (r.cache || r.shared.directory || r.jobs || r.keep_going || stats)) ||
-        (pool.n
-             ? (!sfz_nonempty(pool.identity) || cmd == SF_CLEAN || cmd == DB_CMD ||
-                cmd == TARGETS_CMD || cmd == RECOVER_CMD)
-             : (pool.identity || pool.ssh || pool.ssh_config || pool.workspace || cmd == DIST_CMD)))
-        goto invalid;
+    if (r.shared.directory && !sfz_absolute(r.shared.directory))
+        return sfz_usage(&d, "--shared-cache expected an absolute canonical directory",
+                         r.shared.directory);
+    if (r.shared.directory && !sfz_nonempty(r.shared.scope))
+        return sfz_usage(&d, "--shared-cache requires a nonempty --cache-scope=ID", NULL);
+    if (!r.shared.directory && (r.shared.scope || r.shared.read_only || r.shared.group_access))
+        return sfz_usage(&d, "cache options require --shared-cache=ABSOLUTE_DIR",
+                         r.shared.scope       ? "--cache-scope"
+                         : r.shared.read_only ? "--cache-read-only"
+                                              : "--cache-group");
+    if (confirming && cmd != RECOVER_CMD)
+        return sfz_usage(&d, "--confirm-stopped is only valid with recover", commands[cmd]);
+    if (cmd == RECOVER_CMD && (r.cache || r.shared.directory || r.jobs || r.keep_going || stats))
+        return sfz_usage(&d, "recover does not accept build options",
+                         r.cache              ? "--cache"
+                         : r.shared.directory ? "--shared-cache"
+                         : r.jobs             ? "--jobs"
+                         : r.keep_going       ? "--keep-going"
+                                              : "--stats");
+    if (pool.n && !sfz_nonempty(pool.identity))
+        return sfz_usage(&d, "--worker requires a nonempty --executor-id=ID", NULL);
+    if (pool.n && (cmd == SF_CLEAN || cmd == DB_CMD || cmd == TARGETS_CMD || cmd == RECOVER_CMD))
+        return sfz_usage(&d, "--worker is not supported by this command", commands[cmd]);
+    if (!pool.n &&
+        (pool.identity || pool.ssh || pool.ssh_config || pool.workspace || cmd == DIST_CMD))
+        return sfz_usage(&d, "expected at least one --worker=HOST,SLOTS for distributed execution",
+                         pool.identity     ? "--executor-id"
+                         : pool.ssh        ? "--ssh"
+                         : pool.ssh_config ? "--ssh-config"
+                         : pool.workspace  ? "--workspace"
+                                           : "distributed");
     bool certificate = cmd == CERTIFY_CMD || cmd == CHECK_CMD;
-    if ((show_argv && cmd != PROVENANCE_CMD) ||
-        (certificate &&
-         (argc - first != 1 || !sfz_path(argv[first]) || stats || r.cache || r.keep_going)))
-        goto invalid;
+    if (show_argv && cmd != PROVENANCE_CMD)
+        return sfz_usage(&d, "--show-argv is only valid with provenance", commands[cmd]);
+    if (certificate && argc - first != 1)
+        return sfz_usage(&d, "certify and check-certificate require exactly one path after --",
+                         NULL);
+    if (certificate && !sfz_path(argv[first]))
+        return sfz_usage(&d, "expected a canonical relative certificate path", argv[first]);
+    if (certificate && (stats || r.cache || r.keep_going))
+        return sfz_usage(&d, "certificate commands do not accept build options",
+                         stats     ? "--stats"
+                         : r.cache ? "--cache"
+                                   : "--keep-going");
     if (watchopts && cmd != WATCH_CMD)
-        goto invalid;
+        return sfz_usage(&d, "--rounds and --interval-ms are only valid with watch", commands[cmd]);
     if (cmd <= SF_CONSUMERS)
         r.mode = (SF_Mode)cmd;
     d.query = cmd >= SF_GRAPH && cmd <= SF_CONSUMERS;
     if (cmd == SF_IMPACT || cmd == SF_CONSUMERS) {
-        if (argc - first != 1)
-            goto invalid;
+        if (argc - first != 1 || !*argv[first])
+            return sfz_usage(&d, "impact and consumers require one nonempty path after --", NULL);
         r.query = argv[first];
     } else if (first < argc && cmd != RUN_CMD && !certificate) {
         if (cmd >= SF_CLEAN && cmd != WATCH_CMD && cmd != DIST_CMD && cmd != PROVENANCE_CMD &&
             cmd != WHY_CMD)
-            goto invalid;
+            return sfz_usage(&d, "this command does not accept targets after --", commands[cmd]);
         r.targets = (const char *const *)(argv + first);
     }
     if (cmd == PROVENANCE_CMD || cmd == WHY_CMD) {
@@ -351,9 +429,10 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
     r.observer = (SF_Observer){sfz_display, &d};
     sfz_Arena a = {0};
     if (pool.n) {
-        if (!sfz_cli_workers(&a, &pool, first, argv)) {
+        int error = sfz_cli_workers(&a, &pool, first, argv, &d);
+        if (error) {
             sfz_release_arena(&a);
-            goto invalid;
+            return error;
         }
         r.distributed = &pool;
     }
@@ -378,7 +457,10 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
             p.link_flags = sfz_flags(&a, p.link_flags, SF_ARGS("-fsanitize=address,undefined"));
         } else {
             sfz_release_arena(&a);
-            goto invalid;
+            if (cl && !strcmp(profile, "sanitize"))
+                return sfz_usage(&d, "--profile=sanitize requires --driver=gnu", NULL);
+            return sfz_usage(&d, "--profile expected default, debug, release, size or sanitize",
+                             profile);
         }
         char *suffix = sfz_arena_string(&a, ".", profile);
         p.output = sfz_variant(&a, p.output, suffix);
@@ -408,6 +490,7 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
         status = sfz_compdb(p, &r, cmd == TARGETS_CMD);
     else {
         for (size_t round = 1;; round++) {
+            d.position = 0;
             SF_Report report = sf_project(p, r);
             status = report.result == SF_ERROR || (cmd == PROVENANCE_CMD && fflush(stdout) != 0);
             if (stats) {
@@ -440,6 +523,15 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
                             report.shared_hits, report.shared_misses, report.shared_stores,
                             report.shared_skipped);
                 }
+            } else if (!d.json && !d.quiet &&
+                       (r.mode == SF_BUILD || r.mode == SF_REBUILD || r.mode == SF_VERIFY)) {
+                fprintf(stderr, "[sf3] %zu reused, %zu executed, ", report.reused, report.started);
+                if (report.restored)
+                    fprintf(stderr, "%zu restored, ", report.restored);
+                if (status && !report.failed)
+                    fputs("build failed\n", stderr);
+                else
+                    fprintf(stderr, "%zu failed\n", report.failed);
             }
             if (cmd != WATCH_CMD || (rounds && round == rounds))
                 break;
@@ -461,7 +553,4 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
     }
     sfz_release_arena(&a);
     return status;
-invalid:
-    fputs("[sf3] invalid command or arguments. See --help\n", stderr);
-    return 2;
 }

@@ -241,6 +241,17 @@ static SF_Certificate *sfz_issue(const SF_Context *ctx, sfz_History *h) {
     return c;
 }
 
+/* Decorate only the session's copy of the observer, including errors and explanations. */
+typedef struct {
+    SF_Observer observer;
+    size_t total;
+} sfz_Progress;
+static void sfz_progress(void *user, const SF_Event *event) {
+    const sfz_Progress *p = user;
+    SF_Event e = *event;
+    e.total = p->total;
+    p->observer.emit(p->observer.user, &e);
+}
 static SF_Report sfz_session(const SF_Config *cfg, SF_Request request, const SF_Certificate *proof,
                              SF_Certificate **issue) {
     SF_Report rep = {.result = SF_ERROR};
@@ -255,10 +266,21 @@ static SF_Report sfz_session(const SF_Config *cfg, SF_Request request, const SF_
         }
         request.mode = SF_PLAN;
     }
-    if (!cfg || !sfz_path(cfg->state) || (unsigned)r->mode > SF_CONSUMERS ||
-        (r->provenance && r->mode != SF_PLAN) || (r->mode == SF_CLEAN && sfz_len(r->targets)) ||
-        ((r->mode == SF_IMPACT || r->mode == SF_CONSUMERS) && !sfz_nonempty(r->query))) {
-        sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, NULL, "invalid configuration or request");
+    const char *problem = NULL;
+    if (!cfg)
+        problem = "expected an SF_Config, got NULL";
+    else if (!sfz_path(cfg->state))
+        problem = "state must be a nonempty canonical relative directory";
+    else if ((unsigned)r->mode > SF_CONSUMERS)
+        problem = "request.mode is outside the SF_Mode range";
+    else if (r->provenance && r->mode != SF_PLAN)
+        problem = "provenance requires SF_PLAN";
+    else if (r->mode == SF_CLEAN && sfz_len(r->targets))
+        problem = "SF_CLEAN operates on the full inventory and does not accept targets";
+    else if ((r->mode == SF_IMPACT || r->mode == SF_CONSUMERS) && !sfz_nonempty(r->query))
+        problem = "SF_IMPACT and SF_CONSUMERS require a nonempty query";
+    if (problem) {
+        sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, cfg ? cfg->state : NULL, problem);
         return rep;
     }
     for (size_t i = 0; cfg->roots && cfg->roots[i]; i++) {
@@ -299,6 +321,9 @@ static SF_Report sfz_session(const SF_Config *cfg, SF_Request request, const SF_
     }
     if ((r->mode != SF_CLEAN || cfg->count) && !sfz_declare(cfg, r, &graph))
         goto end;
+    sfz_Progress progress = {r->observer, graph.count};
+    if (r->observer.emit && r->mode != SF_CLEAN)
+        request.observer = (SF_Observer){sfz_progress, &progress};
     size_t cap = 0;
     if (!sfz_distribution(&ctx, &cap))
         goto end;

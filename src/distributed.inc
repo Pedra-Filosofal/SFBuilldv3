@@ -7,30 +7,51 @@ static bool sfz_distribution(const SF_Context *c, size_t *cap) {
         *cap = r->jobs ? r->jobs : sf_cpu_count();
         return true;
     }
-    if (r->mode == SF_CLEAN || !d->workers || !d->n || d->n > 1024 || !sfz_nonempty(d->identity) ||
-        (d->ssh && !*d->ssh) || (d->ssh_config && !*d->ssh_config))
-        return sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, NULL,
-                         "invalid worker pool or missing executor identity");
+    if (r->mode == SF_CLEAN)
+        return sfz_declaration(r, SIZE_MAX, NULL, "SF_CLEAN does not accept a worker pool");
+    if (!d->n || d->n > 1024)
+        return sfz_declaration(r, SIZE_MAX, NULL, "distributed.n expected 1..1024 workers, got %zu",
+                               d->n);
+    if (!d->workers)
+        return sfz_declaration(r, SIZE_MAX, NULL, "workers expected %zu entries, got NULL", d->n);
+    if (!sfz_nonempty(d->identity))
+        return sfz_declaration(r, SIZE_MAX, NULL,
+                               "distributed.identity expected a nonempty executor ID, got %s",
+                               sfz_value_text(d->identity));
+    if ((d->ssh && !*d->ssh) || (d->ssh_config && !*d->ssh_config))
+        return sfz_declaration(r, SIZE_MAX, NULL,
+                               "distributed.%s expected a path, got an empty string",
+                               d->ssh && !*d->ssh ? "ssh" : "ssh_config");
     bool remote = false;
     size_t total = 0;
     for (size_t i = 0; i < d->n; i++) {
         const SF_Worker *w = d->workers + i;
-        if (!w->slots || w->slots > SFZ_MAX - total || (w->host && !sfz_host(w->host)))
-            return sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, w->host,
-                             "invalid worker or slot count");
+        if (!w->slots || w->slots > SFZ_MAX - total)
+            return sfz_declaration(r, SIZE_MAX, w->host,
+                                   "workers[%zu].slots expected a positive count within the pool "
+                                   "limit of %u, got %zu with %zu already assigned",
+                                   i, SFZ_MAX, w->slots, total);
+        if (w->host && !sfz_host(w->host))
+            return sfz_declaration(
+                r, SIZE_MAX, w->host,
+                "workers[%zu].host expected a valid SSH host or NULL for local execution", i);
         for (size_t j = 0; j < i; j++) {
             const char *h = d->workers[j].host;
             if ((!h && !w->host) || (h && w->host && !strcmp(h, w->host)))
-                return sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, h, "duplicate worker");
+                return sfz_declaration(r, SIZE_MAX, h, "workers[%zu] duplicates workers[%zu] (%s)",
+                                       i, j, h ? "SSH" : "local");
         }
         total += w->slots;
         remote |= w->host != NULL;
     }
     const char *mount = d->workspace;
-    if ((!remote && (mount || d->ssh || d->ssh_config)) ||
-        (mount && (*mount != '/' || !sfz_path(mount + 1) || strpbrk(mount, "\\:"))))
-        return sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, mount,
-                         "invalid SSH settings or worker workspace");
+    if (!remote && (mount || d->ssh || d->ssh_config))
+        return sfz_declaration(r, SIZE_MAX, mount,
+                               "SSH and workspace settings require a remote worker");
+    if (mount && (*mount != '/' || !sfz_path(mount + 1) || strpbrk(mount, "\\:")))
+        return sfz_declaration(
+            r, SIZE_MAX, mount,
+            "workspace expected an absolute canonical POSIX path without ':' or backslashes");
 #ifdef _WIN32
     if (remote && !mount)
         return sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, NULL,
@@ -39,10 +60,13 @@ static bool sfz_distribution(const SF_Context *c, size_t *cap) {
     for (size_t i = 0; i < c->cfg->count; i++) {
         const SF_Task *t = c->cfg->tasks + i;
         const char *tool = t->argv[0];
-        if (t->policy.execution.host || (remote && *tool == '-') ||
-            (mount && (*tool == '/' || strpbrk(tool, "\\:"))))
-            return sfz_error(r, SF_DIAG_DECLARATION, i, tool,
-                             "pinned host or incompatible command in worker pool");
+        if (t->policy.execution.host)
+            return sfz_declaration(r, i, tool, "execution.host cannot pin a task in a worker pool");
+        if (remote && *tool == '-')
+            return sfz_declaration(r, i, tool, "remote executable cannot start with '-'");
+        if (mount && (*tool == '/' || strpbrk(tool, "\\:")))
+            return sfz_declaration(r, i, tool,
+                                   "mapped workspace requires a relative POSIX executable path");
     }
     *cap = r->jobs && r->jobs < total ? r->jobs : total;
     return true;

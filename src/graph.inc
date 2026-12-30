@@ -99,44 +99,100 @@ static size_t sfz_prefix(const SF_Task *t, const char *arg) {
         return 5;
     return !strcmp(arg, "/clang:{dep}") ? 7 : 0;
 }
-static bool sfz_recipe(const SF_Task *t, size_t count) {
-    if (!t->argv || !sfz_nonempty(t->argv[0]) || (unsigned)t->policy.discovery > SF_DEP_MSVC ||
-        (unsigned)t->policy.toolchain.driver > SF_DRIVER_CLANG_CL ||
-        (t->policy.discovery == SF_DEP_MSVC && (!t->inputs || !t->inputs[0])) ||
-        (t->projections ? t->projection_count != sfz_len(t->inputs) : t->projection_count != 0))
-        return false;
-    for (size_t j = 0; j < t->projection_count; j++)
-        if ((unsigned)t->projections[j] > SF_EXISTS)
-            return false;
-    const SF_Exec *x = &t->policy.execution;
-    if (x->host && (t->argv[0][0] == '-' || !sfz_host(x->host) || !sfz_nonempty(x->identity)))
-        return false;
-    if (x->ssh && (!x->host || !*x->ssh))
-        return false;
-    size_t out = 0, dep = 0;
-    bool one = false, *seen = count == 1 ? &one : sf_priv_zero(count, sizeof *seen);
-    bool ok = true;
+static bool sfz_placeholders(const SF_Task *t, size_t count, bool *seen, const SF_Request *r,
+                             size_t i, const char *path) {
+    size_t dep = 0;
     for (size_t j = 1; t->argv[j]; j++) {
         const char *token = t->argv[j] + sfz_prefix(t, t->argv[j]);
         size_t slot = sfz_out_index(token);
         if (slot != SIZE_MAX) {
-            if (slot >= count || seen[slot]) {
-                ok = false;
-                break;
-            }
+            if (slot == SFZ_MAX)
+                return sfz_declaration(
+                    r, i, path,
+                    "argv[%zu] expected {out} or {out:N} with a decimal index, got %.96s", j,
+                    token);
+            if (slot >= count)
+                return sfz_declaration(r, i, path,
+                                       "argv[%zu] expected output index 0..%zu, got %zu", j,
+                                       count - 1, slot);
+            if (seen[slot])
+                return sfz_declaration(
+                    r, i, path,
+                    "argv[%zu] duplicate output placeholder for slot %zu, expected exactly one", j,
+                    slot);
             seen[slot] = true;
-            out++;
-        }
-        dep += !strcmp(token, "{dep}");
+        } else if (!strcmp(token, "{dep}"))
+            dep++;
     }
+    for (size_t slot = 0; slot < count; slot++)
+        if (!seen[slot])
+            return sfz_declaration(r, i, path,
+                                   "missing output placeholder, expected one {out:%zu}%s, got 0",
+                                   slot, slot ? "" : " or {out}");
+    unsigned expected = t->policy.discovery != SF_DEP_NONE;
+    if (dep != expected)
+        return sfz_declaration(r, i, path, "discovery %s, expected %u {dep} placeholders, got %zu",
+                               expected ? "enabled" : "disabled", expected, dep);
+    return true;
+}
+static bool sfz_recipe(const SF_Task *t, size_t count, const SF_Request *r, size_t i,
+                       const char *path) {
+    if (!t->argv || !sfz_nonempty(t->argv[0]))
+        return sfz_declaration(r, i, path, "argv[0] expected a nonempty executable, got %s",
+                               t->argv ? sfz_value_text(t->argv[0]) : "NULL argv");
+    if ((unsigned)t->policy.discovery > SF_DEP_MSVC)
+        return sfz_declaration(r, i, path,
+                               "discovery expected SF_DEP_NONE, SF_DEP_GNU or SF_DEP_MSVC, got %u",
+                               (unsigned)t->policy.discovery);
+    if ((unsigned)t->policy.toolchain.driver > SF_DRIVER_CLANG_CL)
+        return sfz_declaration(r, i, path,
+                               "toolchain.driver expected GNU, MSVC or clang-cl, got %u",
+                               (unsigned)t->policy.toolchain.driver);
+    if (t->policy.discovery == SF_DEP_MSVC && (!t->inputs || !t->inputs[0]))
+        return sfz_declaration(r, i, path,
+                               "SF_DEP_MSVC expected a source at inputs[0], got no inputs");
+    size_t projections = t->projections ? sfz_len(t->inputs) : 0;
+    if (t->projection_count != projections)
+        return sfz_declaration(
+            r, i, path, "projection_count expected %zu (%s), got %zu", projections,
+            t->projections ? "one per input" : "projections is NULL", t->projection_count);
+    for (size_t j = 0; j < t->projection_count; j++)
+        if ((unsigned)t->projections[j] > SF_EXISTS)
+            return sfz_declaration(
+                r, i, path,
+                "projections[%zu] expected SF_DEFAULT, SF_CONTENT, SF_STAMP or SF_EXISTS, got %u",
+                j, (unsigned)t->projections[j]);
+    const SF_Exec *x = &t->policy.execution;
+    if (x->host && t->argv[0][0] == '-')
+        return sfz_declaration(
+            r, i, path,
+            "remote argv[0] expected an executable, got a leading '-' (use ./ for a local path)");
+    if (x->host && !sfz_host(x->host))
+        return sfz_declaration(
+            r, i, path, "execution.host expected a valid SSH host without a leading '-', got %.96s",
+            sfz_value_text(x->host));
+    if (x->host && !sfz_nonempty(x->identity))
+        return sfz_declaration(
+            r, i, path, "execution.identity expected a nonempty remote environment ID, got %s",
+            sfz_value_text(x->identity));
+    if (x->ssh && !x->host)
+        return sfz_declaration(r, i, path, "execution.ssh expected execution.host, got NULL");
+    if (x->ssh && !*x->ssh)
+        return sfz_declaration(r, i, path,
+                               "execution.ssh expected an executable, got an empty string");
+    bool one = false, *seen = count == 1 ? &one : sf_priv_zero(count, sizeof *seen);
+    bool ok = sfz_placeholders(t, count, seen, r, i, path);
     if (seen != &one)
         free(seen);
-    return ok && out == count && dep == (t->policy.discovery != SF_DEP_NONE);
+    return ok;
 }
 static bool sfz_declare(const SF_Config *c, const SF_Request *r, sfz_Graph *g) {
     size_t n = c->count;
-    if (!n || n > SFZ_MAX || !c->tasks)
-        return sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, NULL, "empty or oversized graph");
+    if (!n || n > SFZ_MAX)
+        return sfz_declaration(r, SIZE_MAX, NULL, "count expected 1..%u tasks, got %zu", SFZ_MAX,
+                               n);
+    if (!c->tasks)
+        return sfz_declaration(r, SIZE_MAX, NULL, "tasks expected %zu entries, got NULL", n);
     g->task_count = n;
     g->degree = sf_priv_zero(n, sizeof(size_t));
     g->offset = sf_priv_zero(n + 1, sizeof(size_t));
@@ -145,10 +201,19 @@ static bool sfz_declare(const SF_Config *c, const SF_Request *r, sfz_Graph *g) {
     g->first = sf_priv_zero(n + 1, sizeof *g->first);
     for (size_t i = 0; i < n; i++) {
         const SF_Task *t = c->tasks + i;
-        if (t->output ? (t->outputs || t->output_count)
-                      : (!t->outputs || !t->output_count || t->policy.publication != SF_FILE))
-            return sfz_error(r, SF_DIAG_DECLARATION, i, t->output,
-                             "declare either output or typed outputs");
+        if (t->output && (t->outputs || t->output_count))
+            return sfz_declaration(r, i, t->output,
+                                   "output cannot be combined with outputs or output_count");
+        if (!t->output && !t->outputs)
+            return sfz_declaration(r, i, NULL,
+                                   "expected output or a typed outputs array, got neither");
+        if (!t->output && !t->output_count)
+            return sfz_declaration(r, i, NULL, "outputs expected a positive output_count, got 0");
+        if (!t->output && t->policy.publication != SF_FILE)
+            return sfz_declaration(r, i, NULL,
+                                   "typed outputs expected policy.publication = SF_FILE, got %u "
+                                   "(set each output kind instead)",
+                                   (unsigned)t->policy.publication);
         size_t count = t->output ? 1 : t->output_count;
         if (count > SFZ_MAX - g->products)
             return sfz_error(r, SF_DIAG_DECLARATION, i, NULL, "too many products");
@@ -162,14 +227,26 @@ static bool sfz_declare(const SF_Config *c, const SF_Request *r, sfz_Graph *g) {
         for (size_t u = base; u < g->first[i + 1]; u++) {
             SF_Output o =
                 t->output ? (SF_Output){t->output, t->policy.publication} : t->outputs[u - base];
-            if ((unsigned)o.kind > SF_TREE || !sfz_safe_product(c, o.path) ||
-                !sfz_insert(&g->producer, o.path, u))
-                return sfz_error(r, SF_DIAG_DECLARATION, i, o.path, "invalid or duplicate output");
+            if ((unsigned)o.kind > SF_TREE)
+                return sfz_declaration(r, i, o.path,
+                                       "output %zu expected SF_FILE, SF_PROGRAM or SF_TREE, got %u",
+                                       u - base, (unsigned)o.kind);
+            if (!sfz_path(o.path))
+                return sfz_declaration(r, i, o.path,
+                                       "output %zu expected a canonical relative path, got %.120s",
+                                       u - base, sfz_value_text(o.path));
+            if (!sfz_safe_product(c, o.path))
+                return sfz_declaration(r, i, o.path, "output overlaps %s",
+                                       sfz_overlap(c->state, o.path) ? "the state directory"
+                                                                     : "a search root");
+            if (!sfz_insert(&g->producer, o.path, u))
+                return sfz_declaration(r, i, o.path,
+                                       "duplicate output, already declared by task %zu",
+                                       sfz_owner(g, o.path));
             g->out[u] = (sfz_Product){o.path, o.kind, i};
         }
-        if (!sfz_recipe(t, g->first[i + 1] - base))
-            return sfz_error(r, SF_DIAG_DECLARATION, i, g->out[base].path,
-                             "invalid recipe, projections or placeholders");
+        if (!sfz_recipe(t, g->first[i + 1] - base, r, i, g->out[base].path))
+            return false;
     }
     for (size_t u = 0; u < g->products; u++)
         if (sfz_ancestor(&g->producer, g->out[u].path))
@@ -183,9 +260,16 @@ static bool sfz_declare(const SF_Config *c, const SF_Request *r, sfz_Graph *g) {
             g->declared = sf_priv_zero(n, sizeof *g->declared);
         for (size_t j = 0; t->inputs && t->inputs[j]; j++) {
             const char *p = t->inputs[j];
-            if (!sfz_path(p) || sfz_overlap(c->state, p) || sfz_ancestor(&g->producer, p))
-                return sfz_error(r, SF_DIAG_DECLARATION, i, p,
-                                 "invalid input or descendant of a product");
+            if (!sfz_path(p))
+                return sfz_declaration(r, i, p,
+                                       "inputs[%zu] expected a canonical relative path, got %.120s",
+                                       j, sfz_value_text(p));
+            if (sfz_overlap(c->state, p))
+                return sfz_declaration(r, i, p, "inputs[%zu] overlaps state directory %.120s", j,
+                                       c->state);
+            if (sfz_ancestor(&g->producer, p))
+                return sfz_declaration(
+                    r, i, p, "inputs[%zu] is inside a product, declare the product itself", j);
             if (index)
                 sfz_insert(g->declared + i, p, j);
             size_t from = sfz_owner(g, p);

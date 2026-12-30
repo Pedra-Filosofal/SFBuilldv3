@@ -211,8 +211,12 @@ static bool sfz_describe(const SF_Context *c, const SF_ObsEpoch *e, SF_Execution
         d->root_path = d->path;
     }
     if (r->explain && r->observer.emit) {
-        SF_Event event = {SF_EV_EXPLAIN, i, row->path,   sf_reason(why.reason),
-                          why.result,    d, SF_DIAG_NONE};
+        SF_Event event = {.kind = SF_EV_EXPLAIN,
+                          .task = i,
+                          .path = row->path,
+                          .message = sf_reason(why.reason),
+                          .code = why.result,
+                          .explanation = d};
         r->observer.emit(r->observer.user, &event);
     }
     if (!r->provenance)

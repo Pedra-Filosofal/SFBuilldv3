@@ -13,9 +13,24 @@ static bool sfz_project_init(sfz_Project *p, SF_Project pr, const SF_Request *r)
         pr.output = sfz_default_output();
     if (!pr.state)
         pr.state = sfz_join(a, ".sf-v3", pr.output);
-    if (!sfz_path(pr.output) || !sfz_path(pr.sources) || !sfz_path(pr.state) ||
-        sfz_overlap(pr.sources, pr.output) || sfz_overlap(pr.sources, pr.state))
-        return sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, pr.output, "invalid project paths");
+    if (!sfz_path(pr.output))
+        return sfz_declaration(r, SIZE_MAX, pr.output,
+                               "output expected a canonical relative path, got %.120s",
+                               sfz_value_text(pr.output));
+    if (!sfz_path(pr.sources))
+        return sfz_declaration(r, SIZE_MAX, pr.sources,
+                               "sources expected a canonical relative path, got %.120s",
+                               sfz_value_text(pr.sources));
+    if (!sfz_path(pr.state))
+        return sfz_declaration(r, SIZE_MAX, pr.state,
+                               "state expected a canonical relative path, got %.120s",
+                               sfz_value_text(pr.state));
+    if (sfz_overlap(pr.sources, pr.output))
+        return sfz_declaration(r, SIZE_MAX, pr.output, "output overlaps sources directory %.120s",
+                               pr.sources);
+    if (sfz_overlap(pr.sources, pr.state))
+        return sfz_declaration(r, SIZE_MAX, pr.state, "state overlaps sources directory %.120s",
+                               pr.sources);
     SF_NativeTarget target = {.kind = SF_EXECUTABLE,
                               .output = pr.output,
                               .cc = pr.cc,
@@ -31,10 +46,13 @@ static bool sfz_project_init(sfz_Project *p, SF_Project pr, const SF_Request *r)
                         .includes = pr.includes,
                         .environment = pr.environment};
     if (r->mode != SF_CLEAN) {
-        if (!sf_sources(pr.sources, ".c", true, &p->sources) || !p->sources.n ||
-            p->sources.n >= SFZ_MAX)
-            return sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, pr.sources,
-                             "cannot enumerate C sources or empty project");
+        if (!sf_sources(pr.sources, ".c", true, &p->sources))
+            return sfz_declaration(r, SIZE_MAX, pr.sources,
+                                   "cannot read sources directory, check the path and permissions");
+        if (!p->sources.n || p->sources.n >= SFZ_MAX)
+            return sfz_declaration(r, SIZE_MAX, pr.sources,
+                                   "sources expected 1..%u .c files, got %zu", SFZ_MAX - 1,
+                                   p->sources.n);
         target.unit_count = p->sources.n;
         SF_Unit *units = sfz_alloc(a, target.unit_count * sizeof *units, _Alignof(SF_Unit));
         target.units = units;

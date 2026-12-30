@@ -222,31 +222,108 @@ static SF_Task sfz_link_target(sfz_Arena *a, const SF_NativeTarget *t, const cha
                                 .toolchain = t->toolchain,
                                 .execution = t->execution}};
 }
+static bool sfz_validate_target(const SF_NativeTarget *t, size_t i, size_t remaining,
+                                const SF_Request *r) {
+    const char *path = t->output;
+    if ((unsigned)t->kind > SF_SHARED_LIBRARY)
+        return sfz_declaration(
+            r, SIZE_MAX, path,
+            "targets[%zu].kind expected SF_EXECUTABLE, SF_ARCHIVE or SF_SHARED_LIBRARY, got %u", i,
+            (unsigned)t->kind);
+    if (!sfz_path(path))
+        return sfz_declaration(r, SIZE_MAX, path,
+                               "targets[%zu].output expected a canonical relative path, got %.120s",
+                               i, sfz_value_text(path));
+    SF_Driver driver = t->toolchain.driver;
+    if ((unsigned)driver > SF_DRIVER_CLANG_CL)
+        return sfz_declaration(
+            r, SIZE_MAX, path,
+            "targets[%zu].toolchain.driver expected GNU, MSVC or clang-cl, got %u", i,
+            (unsigned)driver);
+    const char *cl = driver == SF_DRIVER_MSVC ? "MSVC" : "clang-cl";
+    if (driver != SF_DRIVER_GNU && t->kind == SF_SHARED_LIBRARY)
+        return sfz_declaration(r, SIZE_MAX, path,
+                               "targets[%zu] SF_SHARED_LIBRARY expected a GNU driver, got %s", i,
+                               cl);
+    if ((unsigned)t->archive_mode > SF_AR_PORTABLE)
+        return sfz_declaration(r, SIZE_MAX, path,
+                               "targets[%zu].archive_mode expected SF_AR_AUTO, SF_AR_DETERMINISTIC "
+                               "or SF_AR_PORTABLE, got %u",
+                               i, (unsigned)t->archive_mode);
+    if (driver != SF_DRIVER_GNU && t->archive_mode != SF_AR_AUTO)
+        return sfz_declaration(
+            r, SIZE_MAX, path, "targets[%zu].archive_mode expected SF_AR_AUTO for %s, got %s", i,
+            cl, t->archive_mode == SF_AR_PORTABLE ? "SF_AR_PORTABLE" : "SF_AR_DETERMINISTIC");
+    if (t->unit_count && !t->units)
+        return sfz_declaration(r, SIZE_MAX, path,
+                               "targets[%zu].units expected %zu entries, got NULL", i,
+                               t->unit_count);
+    if (t->unit_count >= remaining)
+        return sfz_declaration(
+            r, SIZE_MAX, path,
+            "targets[%zu] expected at most %zu remaining tasks, got %zu units plus one link task",
+            i, remaining, t->unit_count);
+    if (t->kind == SF_ARCHIVE) {
+        if (sfz_len(t->libraries))
+            return sfz_declaration(r, SIZE_MAX, path,
+                                   "targets[%zu].libraries expected 0 for SF_ARCHIVE, got %zu", i,
+                                   sfz_len(t->libraries));
+        if (sfz_len(t->link_flags))
+            return sfz_declaration(r, SIZE_MAX, path,
+                                   "targets[%zu].link_flags expected 0 for SF_ARCHIVE, got %zu", i,
+                                   sfz_len(t->link_flags));
+        if (t->linker)
+            return sfz_declaration(
+                r, SIZE_MAX, path,
+                "targets[%zu].linker expected NULL for SF_ARCHIVE, got %.96s (use archiver)", i,
+                sfz_value_text(t->linker));
+    } else if (t->archiver || t->archive_mode != SF_AR_AUTO) {
+        return sfz_declaration(r, SIZE_MAX, path, "targets[%zu].%s expected SF_ARCHIVE, got %s", i,
+                               t->archiver ? "archiver" : "archive_mode",
+                               t->kind == SF_EXECUTABLE ? "SF_EXECUTABLE" : "SF_SHARED_LIBRARY");
+    }
+    if (r->mode != SF_CLEAN && !t->unit_count && !sfz_len(t->libraries))
+        return sfz_declaration(r, SIZE_MAX, path, "targets[%zu] expected at least one %s, got none",
+                               i, t->kind == SF_ARCHIVE ? "unit" : "unit or library");
+    for (size_t j = 0; j < t->unit_count; j++) {
+        const SF_Unit *u = t->units + j;
+        if (!sfz_path(u->source))
+            return sfz_declaration(
+                r, SIZE_MAX, path,
+                "targets[%zu].units[%zu].source expected a canonical relative path, got %.120s", i,
+                j, sfz_value_text(u->source));
+        if (!sfz_path(u->object))
+            return sfz_declaration(
+                r, SIZE_MAX, path,
+                "targets[%zu].units[%zu].object expected a canonical relative path, got %.120s", i,
+                j, sfz_value_text(u->object));
+    }
+    return true;
+}
 static bool sfz_native_init(sfz_Project *p, const SF_Native *pr, const SF_Request *r) {
-    if (!pr || !sfz_path(pr->state) || pr->count > SFZ_MAX || (pr->count && !pr->targets) ||
-        pr->task_count > SFZ_MAX || (pr->task_count && !pr->tasks))
-        return sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, NULL, "invalid native project");
+    if (!pr)
+        return sfz_declaration(r, SIZE_MAX, NULL, "expected an SF_Native project, got NULL");
+    if (!sfz_path(pr->state))
+        return sfz_declaration(r, SIZE_MAX, pr->state,
+                               "state expected a canonical relative path, got %.120s",
+                               sfz_value_text(pr->state));
+    if (pr->count > SFZ_MAX)
+        return sfz_declaration(r, SIZE_MAX, NULL, "count expected at most %u targets, got %zu",
+                               SFZ_MAX, pr->count);
+    if (pr->count && !pr->targets)
+        return sfz_declaration(r, SIZE_MAX, NULL, "targets expected %zu entries, got NULL",
+                               pr->count);
+    if (pr->task_count > SFZ_MAX)
+        return sfz_declaration(r, SIZE_MAX, NULL, "task_count expected at most %u tasks, got %zu",
+                               SFZ_MAX, pr->task_count);
+    if (pr->task_count && !pr->tasks)
+        return sfz_declaration(r, SIZE_MAX, NULL, "tasks expected %zu entries, got NULL",
+                               pr->task_count);
     size_t n = pr->task_count;
     for (size_t i = 0; i < pr->count; i++) {
         const SF_NativeTarget *t = pr->targets + i;
-        if ((unsigned)t->kind > SF_SHARED_LIBRARY || !sfz_path(t->output) ||
-            (unsigned)t->toolchain.driver > SF_DRIVER_CLANG_CL ||
-            (t->toolchain.driver != SF_DRIVER_GNU &&
-             (t->kind == SF_SHARED_LIBRARY || t->archive_mode != SF_AR_AUTO)) ||
-            (t->unit_count && !t->units) || t->unit_count >= SFZ_MAX - n ||
-            (t->kind == SF_ARCHIVE &&
-             (sfz_len(t->libraries) || sfz_len(t->link_flags) || t->linker)) ||
-            (unsigned)t->archive_mode > SF_AR_PORTABLE ||
-            (t->kind != SF_ARCHIVE && (t->archiver || t->archive_mode != SF_AR_AUTO)) ||
-            (r->mode != SF_CLEAN && !t->unit_count && !sfz_len(t->libraries)))
-            return sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, t->output,
-                             "invalid native target or tool selection");
-        for (size_t j = 0; j < t->unit_count; j++) {
-            const SF_Unit *u = t->units + j;
-            if (!sfz_path(u->source) || !sfz_path(u->object))
-                return sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, t->output,
-                                 "invalid source or object path");
-        }
+        if (!sfz_validate_target(t, i, SFZ_MAX - n, r))
+            return false;
         n += t->unit_count + 1;
     }
     p->cfg = (SF_Config){.state = pr->state, .environment = pr->environment};
@@ -256,7 +333,8 @@ static bool sfz_native_init(sfz_Project *p, const SF_Native *pr, const SF_Reques
     if (r->mode == SF_CLEAN && !n)
         return true;
     if (!n)
-        return sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, NULL, "empty native project");
+        return sfz_declaration(r, SIZE_MAX, NULL,
+                               "native project expected at least one target or task, got none");
     sfz_Arena *a = &p->storage;
     SF_Task *tasks = sfz_alloc(a, n * sizeof *tasks, _Alignof(SF_Task));
     p->cfg.tasks = tasks;

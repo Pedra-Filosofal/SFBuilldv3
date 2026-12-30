@@ -400,7 +400,7 @@ static unsigned host_case(unsigned n) {
     const char *args[] = {bit(n, 7) ? "-tool" : "tool", "{out}", NULL};
     SF_Task t = {.argv = args,
                  .policy.execution = {.host = host, .identity = bit(n, 6) ? "sdk" : NULL}};
-    return sfz_host(host) + 2 * sfz_recipe(&t, 1);
+    return sfz_host(host) + 2 * sfz_recipe(&t, 1, &(SF_Request){0}, 0, NULL);
 }
 static unsigned release_case(unsigned n) {
     Fixture f = {0};

@@ -231,6 +231,7 @@ typedef struct {
     int code;
     const SF_Explanation *explanation; /* SF_EV_EXPLAIN only */
     SF_Diagnostic diagnostic;          /* category of SF_EV_ERROR */
+    size_t total; /* requested tasks per pass, 0 before graph selection or during clean */
 } SF_Event;
 typedef struct {
     void (*emit)(void *user, const SF_Event *event);
