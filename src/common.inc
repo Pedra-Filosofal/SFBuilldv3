@@ -95,8 +95,20 @@ static size_t sfz_lookup(const sfz_Map *m, const char *key) {
     const sfz_Entry *e = m->v + sfz_slot(m, key);
     return e->key ? e->value : SIZE_MAX;
 }
+static size_t sfz_map_limit(size_t capacity) {
+    return SFZ_DENSE_MAP ? capacity - capacity / 4 : capacity / 2;
+}
+/* Only for empty tables with an exact, bounded product count. */
+static void sfz_map_hint(sfz_Map *m, size_t count) {
+    if (!SFZ_RESERVE_MAP || !count)
+        return;
+    m->cap = 32;
+    while (sfz_map_limit(m->cap) < count)
+        m->cap *= 2;
+    m->v = sf_priv_zero(m->cap, sizeof *m->v);
+}
 static bool sfz_insert(sfz_Map *m, const char *key, size_t index) {
-    if (!m->cap || (m->n + 1) * 2 > m->cap) {
+    if (m->n >= sfz_map_limit(m->cap)) {
         sfz_Entry *old = m->v;
         size_t cap = m->cap;
         m->cap = cap ? cap * 2 : 32;
@@ -116,7 +128,12 @@ static bool sfz_insert(sfz_Map *m, const char *key, size_t index) {
 static bool sfz_ancestor(const sfz_Map *m, const char *key) {
     if (!strchr(key, '/'))
         return false;
-    char *p = sfz_dup(key);
+    char local[SFZ_LOCAL_PREFIX ? 512 : 1];
+    char *p;
+    if (SFZ_LOCAL_PREFIX && strlen(key) < sizeof local)
+        p = strcpy(local, key);
+    else
+        p = sfz_dup(key);
     bool found = false;
     for (char *q = p; *q; q++)
         if (*q == '/') {
@@ -126,6 +143,7 @@ static bool sfz_ancestor(const sfz_Map *m, const char *key) {
             if (found)
                 break;
         }
-    free(p);
+    if (p != local)
+        free(p);
     return found;
 }

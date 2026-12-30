@@ -110,6 +110,10 @@ O resumo do build vai para `stderr`. `executed` conta os comandos iniciados, inc
 
 Com `--json`, os eventos incluem `total`. Os eventos `plan`, `start`, `reuse` e `restore` de uma tarefa também incluem `current`. Erros de uso retornam código 2 e indicam a opção ou combinação recusada. Ferramentas externas também podem escrever em `stderr`. Para receber apenas eventos do motor, use [SF_Observer](docs/receitas.md#diagnósticos-na-api-c).
 
+## Benchmarks
+
+Use `python bench/run.py masks` para avaliar as 32 combinações de otimizações e gerar os perfis locais `balanced`, `memory` e `velocity`. Para comparar o SFBuild com Ninja, GNU Make e CMake com os dois geradores, rode `python bench/run.py compare --extra`. O [guia de benchmarks](bench/README.md) descreve os cenários, oráculos e limites das medições.
+
 ## Desenvolvimento
 
 Com Python 3.9+ e GCC, rode `python tools/check.py` na raiz para verificar o header e executar a suíte nativa. No Linux e no macOS, use `python3`. Para gerar o header após editar [src/](src/), execute `python tools/amalgamate.py`. A [suíte formal](tests/formal/README.md) usa Lean e CBMC e pode ser executada separadamente.

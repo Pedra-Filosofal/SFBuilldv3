@@ -1,0 +1,7 @@
+#define SF_BUILD_IMPLEMENTATION
+#define SF_BUILD_CLI
+#include "sf_build_v3.h"
+int main(int argc, char **argv) {
+    SF_Project project = {.cc = getenv("CC"), .flags = SF_ARGS("-std=c11", "-O0")};
+    return sf_project_main(argc, argv, project);
+}

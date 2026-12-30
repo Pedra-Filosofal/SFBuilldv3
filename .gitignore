@@ -2,6 +2,7 @@
 /toolchains/
 /.downloads/
 /.tmp*/
+/bench-results/
 
 # Build products and test state
 *.exe

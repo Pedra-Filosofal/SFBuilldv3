@@ -7,7 +7,7 @@ base = Path(__file__).resolve().parents[1]
 groups = [
     ("", "api system_api"),
     ("#if defined(SF_BUILD_IMPLEMENTATION) && !defined(SF_BUILD_V3_IMPLEMENTED)\n"
-     "#define SF_BUILD_V3_IMPLEMENTED", "core hash platform common wire ssh history certificate graph env observation "
+     "#define SF_BUILD_V3_IMPLEMENTED", "options core hash platform common wire ssh history certificate graph env observation "
      "depfile publication store msvc tree_store distributed runner process_wait execution shared diagnostics scheduler session native project"),
     ("#ifdef SF_BUILD_CLI", "json report cli"),
 ]

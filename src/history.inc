@@ -165,8 +165,10 @@ static bool sfz_load_records(const char *path, sfz_History *h, SF_Digest *bindin
     bool tagged = !binding && ok && magic[4] == 3;
     size_t minimum = tagged ? 112 : scoped ? 108 : 76;
     ok = ok && sfz_get32(&w, &n) && n <= SFZ_MAX && n <= (w.n - w.at) / minimum && (!binding || n);
-    if (ok)
+    if (ok) {
         h->rows = sf_priv_zero(n, sizeof *h->rows);
+        sfz_map_hint(&h->index, n);
+    }
     for (size_t i = 0; ok && i < n; i++) {
         sfz_Record *r = h->rows + i;
         uint32_t id, kind, nrefs, provisional = 0;

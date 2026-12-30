@@ -56,6 +56,9 @@ jobs:
           args=(--rounds 20)
           if [[ "$SCALE" == "true" ]]; then args+=(--scale); fi
           python3 -u tools/coverage.py "${args[@]}"
+      - name: Validar benchmarks, oráculos e integração com os geradores
+        if: matrix.suite == 'coverage'
+        run: python3 -u bench/run.py all --smoke --extra
 
       - name: Suíte instrumentada
         if: matrix.suite == 'sanitize'

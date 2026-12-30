@@ -150,8 +150,10 @@ static void *sf_priv_reserve(void *v, size_t *cap, size_t need, size_t width, si
     size_t n = *cap ? *cap : initial;
     if (n > limit)
         n = limit;
-    while (n < need)
-        n = n > limit / 2 ? limit : n * 2;
+    while (n < need) {
+        size_t step = SFZ_COMPACT_VECTOR ? n / 2 + n % 2 : n;
+        n = step > limit - n ? limit : n + step;
+    }
     v = sf_priv_mem(v, n * width);
     *cap = n;
     return v;

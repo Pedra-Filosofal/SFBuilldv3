@@ -221,6 +221,7 @@ static bool sfz_declare(const SF_Config *c, const SF_Request *r, sfz_Graph *g) {
         g->first[i + 1] = g->products;
     }
     g->out = sf_priv_zero(g->products, sizeof *g->out);
+    sfz_map_hint(&g->producer, g->products);
     for (size_t i = 0; i < n; i++) {
         const SF_Task *t = c->tasks + i;
         size_t base = g->first[i];
@@ -255,7 +256,7 @@ static bool sfz_declare(const SF_Config *c, const SF_Request *r, sfz_Graph *g) {
     size_t ne = 0;
     for (size_t i = 0; i < n; i++) {
         const SF_Task *t = c->tasks + i;
-        bool index = t->policy.discovery != SF_DEP_NONE && sfz_len(t->inputs) > 8;
+        bool index = t->policy.discovery != SF_DEP_NONE && sfz_len(t->inputs) > SFZ_INDEX_THRESHOLD;
         if (index && !g->declared)
             g->declared = sf_priv_zero(n, sizeof *g->declared);
         for (size_t j = 0; t->inputs && t->inputs[j]; j++) {

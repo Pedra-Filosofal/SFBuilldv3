@@ -394,6 +394,29 @@ char *sf_executable_path(const char *fallback_name);
 #endif /* SF_BUILD_V3_H */
 #if defined(SF_BUILD_IMPLEMENTATION) && !defined(SF_BUILD_V3_IMPLEMENTED)
 #define SF_BUILD_V3_IMPLEMENTED
+/* ---------------- options ---------------- */
+/* Compile-time implementation choices. No bit relaxes observation,
+   acceptance, diagnostics or the on-disk format. Zero is the reference. */
+#ifndef SF_BUILD_SEARCH_MASK
+#define SF_BUILD_SEARCH_MASK 0
+#endif
+#ifndef SF_BUILD_REDUCTION_MASK
+#define SF_BUILD_REDUCTION_MASK 0
+#endif
+#if SF_BUILD_SEARCH_MASK < 0 || SF_BUILD_SEARCH_MASK > 7
+#error "SF_BUILD_SEARCH_MASK must be in 0..7"
+#endif
+#if SF_BUILD_REDUCTION_MASK < 0 || SF_BUILD_REDUCTION_MASK > 3
+#error "SF_BUILD_REDUCTION_MASK must be in 0..3"
+#endif
+enum {
+    SFZ_LOCAL_PREFIX = SF_BUILD_SEARCH_MASK & 1,
+    SFZ_INDEX_THRESHOLD = (SF_BUILD_SEARCH_MASK & 2) ? 32 : 8,
+    SFZ_DENSE_MAP = SF_BUILD_SEARCH_MASK & 4,
+    SFZ_RESERVE_MAP = SF_BUILD_REDUCTION_MASK & 1,
+    SFZ_COMPACT_VECTOR = SF_BUILD_REDUCTION_MASK & 2
+};
+
 /* ---------------- core ---------------- */
 #include <string.h>
 static bool sfz_equal(SF_Digest a, SF_Digest b) {
@@ -795,8 +818,10 @@ static void *sf_priv_reserve(void *v, size_t *cap, size_t need, size_t width, si
     size_t n = *cap ? *cap : initial;
     if (n > limit)
         n = limit;
-    while (n < need)
-        n = n > limit / 2 ? limit : n * 2;
+    while (n < need) {
+        size_t step = SFZ_COMPACT_VECTOR ? n / 2 + n % 2 : n;
+        n = step > limit - n ? limit : n + step;
+    }
     v = sf_priv_mem(v, n * width);
     *cap = n;
     return v;
@@ -2478,8 +2503,20 @@ static size_t sfz_lookup(const sfz_Map *m, const char *key) {
     const sfz_Entry *e = m->v + sfz_slot(m, key);
     return e->key ? e->value : SIZE_MAX;
 }
+static size_t sfz_map_limit(size_t capacity) {
+    return SFZ_DENSE_MAP ? capacity - capacity / 4 : capacity / 2;
+}
+/* Only for empty tables with an exact, bounded product count. */
+static void sfz_map_hint(sfz_Map *m, size_t count) {
+    if (!SFZ_RESERVE_MAP || !count)
+        return;
+    m->cap = 32;
+    while (sfz_map_limit(m->cap) < count)
+        m->cap *= 2;
+    m->v = sf_priv_zero(m->cap, sizeof *m->v);
+}
 static bool sfz_insert(sfz_Map *m, const char *key, size_t index) {
-    if (!m->cap || (m->n + 1) * 2 > m->cap) {
+    if (m->n >= sfz_map_limit(m->cap)) {
         sfz_Entry *old = m->v;
         size_t cap = m->cap;
         m->cap = cap ? cap * 2 : 32;
@@ -2499,7 +2536,12 @@ static bool sfz_insert(sfz_Map *m, const char *key, size_t index) {
 static bool sfz_ancestor(const sfz_Map *m, const char *key) {
     if (!strchr(key, '/'))
         return false;
-    char *p = sfz_dup(key);
+    char local[SFZ_LOCAL_PREFIX ? 512 : 1];
+    char *p;
+    if (SFZ_LOCAL_PREFIX && strlen(key) < sizeof local)
+        p = strcpy(local, key);
+    else
+        p = sfz_dup(key);
     bool found = false;
     for (char *q = p; *q; q++)
         if (*q == '/') {
@@ -2509,7 +2551,8 @@ static bool sfz_ancestor(const sfz_Map *m, const char *key) {
             if (found)
                 break;
         }
-    free(p);
+    if (p != local)
+        free(p);
     return found;
 }
 
@@ -2914,8 +2957,10 @@ static bool sfz_load_records(const char *path, sfz_History *h, SF_Digest *bindin
     bool tagged = !binding && ok && magic[4] == 3;
     size_t minimum = tagged ? 112 : scoped ? 108 : 76;
     ok = ok && sfz_get32(&w, &n) && n <= SFZ_MAX && n <= (w.n - w.at) / minimum && (!binding || n);
-    if (ok)
+    if (ok) {
         h->rows = sf_priv_zero(n, sizeof *h->rows);
+        sfz_map_hint(&h->index, n);
+    }
     for (size_t i = 0; ok && i < n; i++) {
         sfz_Record *r = h->rows + i;
         uint32_t id, kind, nrefs, provisional = 0;
@@ -3313,6 +3358,7 @@ static bool sfz_declare(const SF_Config *c, const SF_Request *r, sfz_Graph *g) {
         g->first[i + 1] = g->products;
     }
     g->out = sf_priv_zero(g->products, sizeof *g->out);
+    sfz_map_hint(&g->producer, g->products);
     for (size_t i = 0; i < n; i++) {
         const SF_Task *t = c->tasks + i;
         size_t base = g->first[i];
@@ -3347,7 +3393,7 @@ static bool sfz_declare(const SF_Config *c, const SF_Request *r, sfz_Graph *g) {
     size_t ne = 0;
     for (size_t i = 0; i < n; i++) {
         const SF_Task *t = c->tasks + i;
-        bool index = t->policy.discovery != SF_DEP_NONE && sfz_len(t->inputs) > 8;
+        bool index = t->policy.discovery != SF_DEP_NONE && sfz_len(t->inputs) > SFZ_INDEX_THRESHOLD;
         if (index && !g->declared)
             g->declared = sf_priv_zero(n, sizeof *g->declared);
         for (size_t j = 0; t->inputs && t->inputs[j]; j++) {
