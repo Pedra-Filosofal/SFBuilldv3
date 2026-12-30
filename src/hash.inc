@@ -1,4 +1,3 @@
-/* Selected platform routines adapted from SFBuildv2, revision 1d90ad9. */
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

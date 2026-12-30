@@ -7,7 +7,7 @@ import shutil
 import subprocess as sp
 import tempfile
 
-root = Path(__file__).resolve().parents[1]
+root = Path(__file__).resolve().parents[2]
 zig = shutil.which(os.environ.get("ZIG", "zig"))
 if not zig:
     raise SystemExit("Set ZIG to a Zig executable with clang, lib and lld-link subcommands")
@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory(prefix="sf-cl-") as tmp:
             "-Werror",
             "-I",
             root / "dist",
-            root / "tests/toolchains.c",
+            root / "tests/platform/toolchains.c",
             "-o",
             d / "tools",
         ],

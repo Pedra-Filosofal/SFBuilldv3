@@ -1,0 +1,71 @@
+# Desenvolvimento
+
+Execute os comandos na raiz do repositório com Python 3.9 ou superior. No Windows, use `python`. Em Linux e macOS, substitua por `python3`. Os scripts usam a biblioteca padrão do Python.
+
+## Ciclo local
+
+Edite os módulos em [src/](../src/). [amalgamate.py](../tools/amalgamate.py) gera o arquivo de distribuição [sf_build_v3.h](../dist/sf_build_v3.h) com finais de linha LF. Versione esse arquivo junto com as mudanças de código. Os testes conferem se ele está atualizado antes de compilar.
+
+```sh
+python tools/amalgamate.py
+python tools/check.py
+```
+
+| Comando | O que executa |
+|---|---|
+| `python tools/amalgamate.py --check` | Compara o header com os módulos sem escrever arquivos |
+| `python tools/check.py kernel` | Verifica o header e as 32.768 combinações do núcleo em C |
+| `python tools/check.py native` | Inclui o núcleo e os testes da plataforma. É o padrão |
+| `python tools/check.py formal` | Inclui o núcleo e a [verificação Lean, C e CBMC](../tests/formal/README.md) |
+| `python tools/check.py all` | Combina as suítes nativa e formal da máquina atual |
+
+As suítes usam diretórios temporários. Os programas em [tests/integration/](../tests/integration/) criam e removem arquivos relativos ao diretório de trabalho. Use o executor para mantê-los isolados.
+
+### Testes por plataforma
+
+- **Windows** usa GCC/MinGW por padrão. Testa Win32, o exemplo `hello` e os adaptadores encontrados no PATH. Para exigir um driver específico, execute `python tools/check.py native --cc cl` ou `python tools/check.py native --cc clang-cl` em um terminal x64 com o SDK do Windows e os headers do Visual Studio configurados.
+- **Linux** requer GCC, GNU ar, Bash e utilitários POSIX. A suíte [tests/run.py](../tests/run.py) compila os testes de integração, simula kqueue e compara builds incrementais com builds limpos. Para os testes opcionais em [tests/platform/](../tests/platform/), `clang_cl.py` usa Zig e `ssh_loopback.py` requer OpenSSH local.
+- **macOS** usa Apple Clang para o núcleo, a API, os workers simulados e os certificados.
+
+### Lean e CBMC
+
+A suíte formal precisa de GCC, Lean 4.37.1 com Lake e CBMC 6.11.0. Para preparar as ferramentas em Windows x64 ou Ubuntu 24.04 x64, execute uma vez o primeiro comando abaixo. O segundo confere uma instalação existente sem fazer downloads.
+
+```sh
+python tools/toolchains.py
+python tools/toolchains.py --check
+python tools/check.py formal
+```
+
+O [instalador](../tools/toolchains.py) usa `curl`, confere o SHA-256 dos pacotes oficiais e extrai as ferramentas em `toolchains/`. Ele usa Windows Installer em modo de extração no Windows e `tar`, `zstd` e `dpkg-deb` no Ubuntu. Os arquivos de instalação ficam em `.downloads/`. Ambas as pastas ficam fora do Git.
+
+Para usar ferramentas já instaladas, mantenha os executáveis no PATH ou defina `SFBUILD_TOOLS` com o caminho da pasta de toolchains portáteis. Os comandos de teste priorizam os binários locais e preservam o ambiente do terminal. Nenhum teste inicia downloads.
+
+### Cobertura e sanitizadores no Linux
+
+Use GCC e gcov da mesma instalação. A cobertura agrega linhas e funções do header por módulo de origem, contando cada trecho uma vez. A medição exclui o teste isolado do núcleo, os ramos e o código excluído pelo pré-processador.
+
+```sh
+python3 tools/coverage.py --rounds 20
+CC=clang ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 python3 tests/run.py --sanitize --rounds 12
+```
+
+Acrescente `--scale` ao comando de cobertura para testar 1.500 tarefas com 1.024 dependências cada.
+
+## GitHub Actions
+
+O [workflow](../.github/workflows/sfbuild-v3.yml) executa os sete jobs a cada push na `main`. Um novo push cancela a execução anterior em andamento. Os resultados e logs ficam no Actions.
+
+Em **Actions → SFBuild V3 → Run workflow**, selecione `all`, `linux`, `windows`, `macos` ou `formal`. A seleção `linux` inclui a verificação formal. A opção `scale` afeta o job de cobertura e vem desativada.
+
+## O que cada job verifica
+
+| Ambiente | Testes |
+|---|---|
+| Ubuntu 24.04 x64 com GCC | Núcleo, suíte completa, 20 rodadas do oráculo incremental e cobertura por módulo com gcov |
+| Ubuntu 24.04 x64 com Clang | Núcleo e suíte com ASan, detecção de vazamentos, UBSan e 12 rodadas do oráculo |
+| Ubuntu 24.04 ARM64 com GCC | Núcleo, suíte nativa e 12 rodadas do oráculo |
+| Ubuntu 24.04 x64 com Lean e CBMC | [Contratos e equivalência Lean/C](../tests/formal/README.md), builds em diretórios independentes, verificação simbólica do núcleo, distribuição e campos binários, além do teste C independente. O resumo mostra os limites e os casos por família |
+| macOS 15 ARM64 com Apple Clang | Núcleo, API, pool com transporte simulado, recuperação e certificados |
+| Windows Server 2025 x64 com MSVC | Núcleo, Win32, compilação, biblioteca estática, link, reuso e limpeza com `cl`, `lib` e `link` |
+| Windows Server 2025 x64 com clang-cl | Mesmos testes com `clang-cl`, `llvm-lib` e `lld-link` |

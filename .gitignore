@@ -1,7 +1,6 @@
-# Portable toolchains and local labs
+# Portable toolchains and scratch space
 /toolchains/
 /.downloads/
-/.linux_lab/
 /.tmp*/
 
 # Build products and test state
@@ -17,6 +16,11 @@ __pycache__/
 .sf-v3/
 /examples/*/build
 /examples/*/app
+/examples/dag/.sf3/
+/examples/dag/out/
+/examples/native/.sf-native/
+/examples/native/bin/
+/examples/native/gen/
+/examples/native/obj/
 /tests/**/work/
 *.log
-!/validation/*.log

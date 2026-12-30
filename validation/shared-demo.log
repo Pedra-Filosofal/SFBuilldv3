@@ -1,7 +1,0 @@
-Build                     Inícios  Importadas   Locais   Gravadas
-A com cache vazio                3           0        0         3
-B sem histórico                  0           3        0         0
-B sem mudanças                   0           0        3         0
-B com uma edição                 2           0        1         0
-B com edição revertida           0           2        1         0
-Olá, SFBuild V3!

@@ -72,7 +72,7 @@ static char *sfz_ticket(const char *guard) {
     return path;
 }
 static bool sfz_ticket_name(const char *name) {
-    /* Alpha 4 used the ordinary staging prefix for its zero-byte guards. */
+    /* Both ticket and staging names can identify zero-byte guards. */
     if (!strncmp(name, "ticket-", 7))
         name += 7;
     else if (!strncmp(name, ".sf-tmp.", 8)) {

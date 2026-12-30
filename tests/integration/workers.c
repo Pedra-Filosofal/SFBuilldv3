@@ -133,7 +133,7 @@ static void recovery(void) {
     assert(sf_recover_remote("guard", stopped, &d) == SF_EXECUTED && d.seen == 2 && !exists(a) &&
            !exists(b));
     assert(sf_recover_remote("guard", NULL, NULL) == SF_REUSED);
-    puts("Recovery: legacy and current guards, full preflight, partial denial, mutation and links "
+    puts("Recovery: both ticket name formats, full preflight, partial denial, mutation and links "
          "OK");
 }
 static void mapped(void) {

@@ -1,4 +1,4 @@
-/* Run only inside the disposable workspace created by verify_v3.py.
+/* Run only inside the disposable workspace created by tools/check.py.
    No expected results are linked into this translation unit. */
 #define SF_BUILD_IMPLEMENTATION
 #include "sf_build_v3.h"

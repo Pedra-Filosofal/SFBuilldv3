@@ -42,8 +42,8 @@ static void sfz_history_free(sfz_History *h) {
     sf_paths_free(&h->names);
     sfz_release_arena(&h->details);
 }
-/* SF3H v2 reserves up to one million bytes for auxiliary diagnostics. Older
-   readers already skip this field. Nothing here participates in sf_decide. */
+/* SF3H v2 reserves up to one million bytes for auxiliary diagnostics. The
+   optional details do not participate in sf_decide. */
 static bool sfz_read_details(sfz_Wire *w, sfz_History *h) {
     char magic[4];
     if (!sfz_take(w, magic, 4) || memcmp(magic, "SFD1", 4))

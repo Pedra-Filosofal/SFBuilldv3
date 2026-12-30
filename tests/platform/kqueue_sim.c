@@ -61,7 +61,7 @@ static bool sf_process_wait(fake_process *p, int *code) {
 #define sf_priv_zero calloc
 #undef __linux__
 #define __NetBSD__ 1
-#include "../src/process_wait.inc"
+#include "../../src/process_wait.inc"
 int main(void) {
     sfz_Job jobs[] = {{{101}}, {{102}}};
     size_t index = 0;

@@ -124,7 +124,7 @@ static bool sfz_cache_end(const SF_Context *ctx, size_t i, const char *path, sfz
     sfz_emit(ctx->request, SF_EV_WARNING, i, path, "invalid shared cache record", 0);
     return false;
 }
-/* One candidate per probe. Older alpha.4 records put the newest list first.
+/* A probe can contain several candidates, newest first.
    Validate the entire record, retaining only that list for local observation. */
 static bool sfz_hint_load(const SF_Context *ctx, size_t i, SF_Digest probe, SF_Paths *deps) {
     char *path = sfz_store_path(ctx, "sf3-v1/deps", probe);

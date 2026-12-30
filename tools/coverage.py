@@ -53,7 +53,7 @@ def collect(folder):
                     bucket = modules.setdefault(module, {"lines": {}, "functions": {}})[kind]
                     key = line if kind == "lines" else (line, record["name"])
                     bucket[key] = bucket.get(key, False) or record[counter] > 0
-    required = {"api", "driver", "build", *(f"alpha{i}" for i in range(2, 7))}
+    required = {"driver", "build", *(p.stem for p in (ROOT / "tests/integration").glob("*.c"))}
     if required - header_files:
         raise ValueError(f"Missing V3 coverage from {sorted(required - header_files)}")
     return modules

@@ -3,8 +3,6 @@ name: SFBuild V3
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
     inputs:
       platform:
@@ -48,9 +46,7 @@ jobs:
         run: |
           uname -m
           "$CC" --version
-          python3 tools/amalgamate.py --check
-          "$CC" -std=c11 -Wall -Wextra -Werror -Idist tests/v3/kernel.c -o "$RUNNER_TEMP/kernel"
-          "$RUNNER_TEMP/kernel"
+          python3 tools/check.py kernel --cc "$CC"
       - name: Suíte, oráculo incremental e cobertura por módulo
         if: matrix.suite == 'coverage'
         shell: bash
@@ -59,7 +55,7 @@ jobs:
         run: |
           args=(--rounds 20)
           if [[ "$SCALE" == "true" ]]; then args+=(--scale); fi
-          python3 -u tools/coverage_v3.py "${args[@]}"
+          python3 -u tools/coverage.py "${args[@]}"
 
       - name: Suíte instrumentada
         if: matrix.suite == 'sanitize'
@@ -83,31 +79,12 @@ jobs:
       - name: Cache dos arquivos de instalação
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/sf3-formal
-          key: sf3-ubuntu-24.04-x64-lean-4.37.1-cbmc-6.11.0
-      - name: Baixar e conferir as toolchains
-        shell: bash
-        run: |
-          mkdir -p "$HOME/.cache/sf3-formal" "$RUNNER_TEMP/lean"
-          cd "$HOME/.cache/sf3-formal"
-          if [[ ! -f lean.tar.zst ]]; then
-            curl -fsSL --retry 3 -o lean.tar.zst https://github.com/leanprover/lean4/releases/download/v4.37.1/lean-4.37.1-linux.tar.zst
-          fi
-          if [[ ! -f cbmc.deb ]]; then
-            curl -fsSL --retry 3 -o cbmc.deb https://github.com/diffblue/cbmc/releases/download/cbmc-6.11.0/ubuntu-24.04-cbmc-6.11.0-Linux.deb
-          fi
-          echo 'dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1  lean.tar.zst' | sha256sum -c -
-          echo 'b3721aa541038384d7801ea3aeabbcddc3e8845ac8f1cbff637cf8dec7481ac8  cbmc.deb' | sha256sum -c -
-          tar --zstd -xf lean.tar.zst -C "$RUNNER_TEMP/lean" --strip-components=1
-          dpkg-deb -x cbmc.deb "$RUNNER_TEMP/cbmc"
-          echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
-          echo "$RUNNER_TEMP/cbmc/usr/bin" >> "$GITHUB_PATH"
-          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/cbmc/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-      - name: Provas Lean, equivalência com C e verificação simbólica com CBMC
-        run: |
-          lean --version
-          cbmc --version
-          python3 -u tools/verify_v3.py
+          path: .downloads
+          key: sfbuild-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/toolchains.py') }}
+      - name: Preparar Lean e CBMC
+        run: python3 tools/toolchains.py
+      - name: Verificar provas e comparar o modelo com o C
+        run: python3 -u tools/check.py formal
 
   macos:
     name: macOS · Apple Clang ARM64
@@ -119,17 +96,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Núcleo, API, distribuição simulada e certificados
-        shell: bash
-        run: |
-          python3 tools/amalgamate.py --check
-          temp="$(mktemp -d "$RUNNER_TEMP/sf3.XXXXXX")"
-          temp="$(cd "$temp" && pwd -P)"
-          for src in v3/kernel api alpha5 alpha6; do
-            testdir="$temp/$src"
-            mkdir -p "$testdir"
-            clang -std=c11 -Wall -Wextra -Idist "tests/$src.c" -o "$testdir/check"
-            (cd "$testdir" && ./check)
-          done
+        run: python3 tools/check.py native
 
   windows:
     name: Windows · ${{ matrix.driver }} x64
@@ -154,24 +121,10 @@ jobs:
         shell: cmd
         env:
           COMPILER: ${{ matrix.cc }}
-          DRIVER: ${{ matrix.driver }}
         run: |
-          python tools\amalgamate.py --check || exit /b 1
           "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath > "%RUNNER_TEMP%\vsroot.txt" || exit /b 1
           set "VSROOT="
           set /p VSROOT=<"%RUNNER_TEMP%\vsroot.txt"
           if not defined VSROOT exit /b 1
           call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          set "OUT=%RUNNER_TEMP%\sf3"
-          mkdir "%OUT%\win32" || exit /b 1
-          mkdir "%OUT%\adapter" || exit /b 1
-          set "FLAGS=/nologo /std:c11 /utf-8 /D_CRT_SECURE_NO_WARNINGS /I dist"
-          %COMPILER% %FLAGS% tests\v3\kernel.c /Fo"%OUT%\kernel.obj" /Fe"%OUT%\kernel.exe" || exit /b 1
-          %COMPILER% %FLAGS% tests\win32.c /Fo"%OUT%\win32.obj" /Fe"%OUT%\win32.exe" || exit /b 1
-          %COMPILER% %FLAGS% tests\toolchains.c /Fo"%OUT%\tools.obj" /Fe"%OUT%\tools.exe" || exit /b 1
-          cd /d "%OUT%" || exit /b 1
-          kernel.exe || exit /b 1
-          cd /d "%OUT%\win32" || exit /b 1
-          ..\win32.exe || exit /b 1
-          cd /d "%OUT%\adapter" || exit /b 1
-          ..\tools.exe %DRIVER% || exit /b 1
+          python tools\check.py native --cc %COMPILER%

@@ -5,7 +5,7 @@ import sys
 import tempfile
 
 here = Path(__file__).resolve().parent
-src = here.parents[1] / "src"
+src = here.parents[2] / "src"
 api = (src / "api.inc").read_text(encoding="utf8")
 types = api[api.index("typedef enum { SF_ERROR"):api.index("SF_FpDiag sf_decide(")]
 core = (src / "core.inc").read_text(encoding="utf8")

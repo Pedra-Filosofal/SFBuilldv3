@@ -46,7 +46,7 @@ def main():
         build(b, cache, "B sem mudanças", (0, 0, 3, 0), readonly=True)
         source = b / "src/greeting.c"
         original = source.read_text(encoding="utf-8")
-        source.write_text(original.replace("V3!", "Alpha 3!"), encoding="utf-8")
+        source.write_text(original.replace("V3!", "editada!"), encoding="utf-8")
         edited = build(b, cache, "B com uma edição", (2, 0, 1, 0), readonly=True)
         if greeting == edited:
             raise SystemExit("Alteração ignorada.")

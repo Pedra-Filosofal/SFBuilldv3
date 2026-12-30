@@ -1,4 +1,3 @@
-/* === 2.5b — SSH command encoding === */
 /* Quote every argument independently for the POSIX login shell. */
 typedef struct {
     char *v;

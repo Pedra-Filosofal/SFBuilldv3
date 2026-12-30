@@ -1,2 +1,0 @@
-scale: 1500 tasks x 1024 dependencies | 7427585 bytes | 2 no-ops OK
-scale certificate: 6435789 bytes | valid then stale OK

@@ -302,7 +302,7 @@ def shared_corruption(base):
     print("Shared integrity: bad checksums, swapped keys, truncated records, bad hints, lost blobs and unavailable store OK")
 
 
-def alpha4_regressions(base):
+def cache_profiles(base):
     d = cached_project(base, "toggle-cache")
     cfg = [*cache_options(base / "empty-ro"), "--cache-read-only"]
     assert [stats(d, *opts)["started"] for opts in [[], [], cfg, cfg, []]] == [3, 0, 0, 0, 0]
@@ -315,8 +315,11 @@ def alpha4_regressions(base):
         lines = build(d, "targets", "--profile=release", SF_TEST_OUTPUT=name).stdout.splitlines()
         assert json.loads(lines[-1]) == out
         build(d, "run", "--profile=release", SF_TEST_OUTPUT=name, code=15)
-    print("Alpha 4: stable local identity, readonly toggle and executable suffix OK")
+    print("Profiles: stable local identity, readonly toggle and executable suffix OK")
 
+
+
+def shared_hints(base):
     store = base / "hints"
     opt = [*cache_options(store), "--cache-group"]
     def variant(name, i):
@@ -346,21 +349,24 @@ def alpha4_regressions(base):
         assert path.stat().st_mode & 0o7777 == (0o2770 if path.is_dir() else 0o660), path
     hints = list((store / "sf3-v1/deps").iterdir())
     assert len(hints) == 2 and all(int.from_bytes(p.read_bytes()[40:44], "little") == 1 for p in hints)
-    # An alpha.4 index can still contain multiple candidate lists. Read the
+    # A dependency index may contain multiple candidate lists. Read the
     # newest, check the complete checksum, and never trust a damaged suffix.
     index = next(p for p in hints if b"src/v4.h" in p.read_bytes())
     body = index.read_bytes()[:-32]
     old = body[:40] + (2).to_bytes(4, "little") + body[44:] + body[44:].replace(b"v4.h", b"v0.h")
     signed = old + hashlib.blake2b(old, digest_size=32).digest()
     index.write_bytes(signed)
-    assert stats(variant("prior-format", 4), *opt, "--cache-read-only")["shared_hits"] == 3
+    assert stats(variant("multiple-lists", 4), *opt, "--cache-read-only")["shared_hits"] == 3
     bad = bytearray(signed)
     bad[-33] ^= 1
     index.write_bytes(bad)
-    assert stats(variant("prior-corrupt", 4), *opt)["started"] == 1
+    assert stats(variant("multiple-corrupt", 4), *opt)["started"] == 1
     assert index.read_bytes()[:-32] == body
-    print("Single dependency list: competing writers, old index, damaged suffix, repair and group modes OK")
+    print("Single dependency list: competing writers, multi-list index, damaged suffix, repair and group modes OK")
 
+
+
+def include_roots(base):
     external = base / "external"
     external.mkdir()
     for i, arg in enumerate(["-Iinclude/", "-I../external", "-I"+str(external), "-I..", "absolute-inside"]):
@@ -380,7 +386,7 @@ def alpha4_regressions(base):
         assert stats(p, **env)["started"]==2 and result(p)==1
     (p/"-").write_text("file")
     assert stats(p, "plan", SF_TEST_FLAG="-I-")["pending"] > 0
-    print("Alpha 4: -I-, inside/absolute/sibling/parent roots and optional headers OK")
+    print("Includes: -I-, inside/absolute/sibling/parent roots and optional headers OK")
     for i, name in enumerate(["h:a.h", "h\\a.h", "a b.h"]):
         config = cache_options(base / f"escaped-{i}")
         for j in [0,1]:
@@ -394,7 +400,7 @@ def alpha4_regressions(base):
             if j:
                 header.write_text("#define VALUE 6\n")
                 assert stats(p, *config)["started"]==2 and result(p)==6
-    print("Alpha 4: GCC depfiles with literal colon, backslash and space, checkpoint, hints OK")
+    print("GCC depfiles with literal colon, backslash and space, checkpoint, hints OK")
 
 
 def shared_parallel(base):
@@ -750,7 +756,19 @@ def certificates(base):
         assert any(x.get("diagnostic") == "certificate" for x in check(code=1))
     path.write_bytes(valid)
     check()
+    # A checkpoint without the optional diagnostics must still support reuse
+    # and certificate issuance. A changed action has no finer cause to report.
     aux = old.index(b"SFD1")
+    body = old[:aux - 4] + bytes(4)
+    history.write_bytes(body + hashlib.blake2b(body, digest_size=32).digest())
+    assert all(p["origin"] == "unknown" and p["predicted_current"] for p in provenance())
+    assert stats(d, "--cache")["reused"] == 2
+    issue()
+    check()
+    header.write_text("#define ANSWER 19\n")
+    assert provenance()[0]["coordinate"] == "action"
+    header.write_text("#define ANSWER 17\n")
+    history.write_bytes(old)
     for at in (aux + 4, aux + 8, aux + 12 + 8 * 32):
         history.write_bytes(changed32(old, at, 2**32 - 1))
         events = build(d, "plan", "--json", code=1).stderr.splitlines()
@@ -811,26 +829,26 @@ if __name__ == "__main__":
     run([sys.executable, "tools/amalgamate.py", "--check"], ROOT)
     with tempfile.TemporaryDirectory(prefix="sf3-") as tmp:
         work = Path(tmp)
-        for binary in ("api", "alpha2", "alpha3", "alpha5", "alpha6", "driver"):
-            run([*cc, *flags, ROOT / f"tests/{binary}.c", "-o", work / binary], ROOT)
-        for binary in ("api", "alpha2", "alpha3", "alpha5", "alpha6"):
-            stage = work / (binary + "-test")
+        run([*cc, *flags, ROOT / "tests/driver.c", "-o", work / "driver"], ROOT)
+        programs = work / "bin"
+        programs.mkdir()
+        for source in sorted((ROOT / "tests/integration").glob("*.c")):
+            binary = programs / source.stem
+            run([*cc, *flags, source, "-o", binary], ROOT)
+            stage = work / (source.stem + "-test")
             stage.mkdir()
-            print(run([work / binary], stage).stdout, end="")
-        assert not list((work / "alpha2-test").rglob("*.sf-tmp.*"))
-        assert not list((work / "alpha3-test").rglob("*.sf-tmp.*"))
-        run([*cc, *flags, ROOT / "tests/alpha4.c", "-o", work/"alpha4"], ROOT)
-        case_dir = work / "alpha4-test"
-        case_dir.mkdir()
-        print(run([work/"alpha4"],case_dir).stdout,end="")
-        assert not list(case_dir.rglob("*.sf-tmp.*"))
+            print(run([binary], stage).stdout, end="")
+            if source.stem in {"outputs", "shared_cache", "publication"}:
+                assert not list(stage.rglob("*.sf-tmp.*"))
         for opts in [[], ["-DOLD_UDATA"]]:
-            run([*cc, *flags, *opts, ROOT/"tests/kqueue_sim.c", "-o", work/"kqueue"], ROOT)
+            run([*cc, *flags, *opts, ROOT/"tests/platform/kqueue_sim.c", "-o", work/"kqueue"], ROOT)
             print(run([work/"kqueue"],work).stdout, end="")
         certificates(work)
         remote_cli(work)
         msvc_fixture(work)
-        alpha4_regressions(work)
+        cache_profiles(work)
+        shared_hints(work)
+        include_roots(work)
         shared_builds(work)
         shared_corruption(work)
         shared_parallel(work)

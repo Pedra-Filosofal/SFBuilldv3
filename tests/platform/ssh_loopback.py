@@ -69,7 +69,7 @@ PermitTTY no
 def exercise(config, work):
     import json
 
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[2]
     exe = work / "build"
     sp.run(
         [

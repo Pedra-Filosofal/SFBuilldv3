@@ -113,7 +113,6 @@ static bool sfz_writer_done(sfz_Writer *w) {
     return fwrite(d, 1, 32, w->f) == 32;
 }
 
-/* === 2.8c — Domain persistence field encoding (boundary) === */
 /* History and artifact field limits belong to the existing wire format,
    not to the underlying stream or hashing primitives. */
 static bool sfz_get32(sfz_Wire *w, uint32_t *v) {

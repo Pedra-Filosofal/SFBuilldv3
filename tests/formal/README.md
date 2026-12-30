@@ -1,6 +1,6 @@
 # Equivalência entre Lean e SFBuild V3
 
-Esta investigação segue a *Fatoração Semântica e sua aplicação à investigação de arquitetura*, em especial as seções 2, 6, 7, 12 e 13. O ponto de partida é uma pergunta observável. Uma representação é suficiente para a pergunta quando duas entradas com a mesma representação sempre produzem a mesma resposta.
+O modelo descreve quais informações bastam para responder a cada pergunta do motor. Uma representação é suficiente para a pergunta quando duas entradas com a mesma representação sempre produzem a mesma resposta.
 
 ## Escopo e critério
 
@@ -45,28 +45,22 @@ Em [Composition.lean](Composition.lean), uma regra tem uma chave, uma receita, u
 ## Como a evidência é produzida
 
 1. [Kernel.lean](Kernel.lean), [Laws.lean](Laws.lean) e [Composition.lean](Composition.lean) provam leis sobre modelos. Por exemplo, `failure_append` permite combinar verificações de listas de tamanho arbitrário preservando a primeira falha. `reach_exact` relaciona a busca limitada com uma caminhada de até `k + 1` arestas. Para três nós bastam três arestas para testemunhar um ciclo.
-2. [Vectors.lean](Vectors.lean) avalia os modelos. [verify_v3.py](../../tools/verify_v3.py) verifica famílias, índices, unicidade e contagens. Envia somente a família e o índice ao [executável C](conformance.c), compilado contra o header distribuído. Cada caso usa uma codificação própria de campos inteiros. A comparação é exata, linha a linha. O programa C também verifica invariantes internos por asserções.
+2. [Vectors.lean](Vectors.lean) avalia os modelos. [check.py](../../tools/check.py) verifica famílias, índices, unicidade e contagens. Envia somente a família e o índice ao [executável C](conformance.c), compilado contra o header distribuído. Cada caso usa uma codificação própria de campos inteiros. A comparação é exata, linha a linha. O programa C também verifica invariantes internos por asserções.
 3. No núcleo, o residual tem seis bits por produto. Representa completude e presença dos dois lados, diferença de ação e diferença de produto. Outros três bits representam conclusão, confirmação e mudança do contexto. Os digests são valores opacos. `normalize` justifica a redução a representantes de igualdade no modelo. A tabela de 64 decisões, 64 falhas e 8 condições globais é extraída das respostas Lean usando `factor_two`.
-4. O [harness do núcleo](../cbmc/core_harness.c) aplica a tabela ao código de `src/core.inc` para duas saídas, ponteiros válidos e digests simbólicos de 32 bytes. O limite de 33 iterações inclui a saída dos laços. A execução avulsa de `check_core.py` sem tabela omite a comparação simbólica com o Lean.
-5. O [segundo harness](../cbmc/boundary_harness.c) usa referências aritméticas independentes. Compara `sfz_choose_worker` com a ocupação em doze avos e a distância na rotação. Para `sfz_get32` e `sfz_write32`, compara octetos em base 256, posição, truncamento e o limite de 1.000.000 do escritor. Os campos cabem em uma transferência. Qualquer acesso a I/O nessa verificação falha. O limite geral é 5 e os laços de transferência têm limite 2, contando a saída. As duas verificações mantêm as asserções de desenrolamento. Os tipos básicos, `memcpy` e `memcmp` são modelados.
+4. O [harness do núcleo](cbmc/core_harness.c) aplica a tabela ao código de `src/core.inc` para duas saídas, ponteiros válidos e digests simbólicos de 32 bytes. O limite de 33 iterações inclui a saída dos laços. A execução avulsa de `check_core.py` sem tabela omite a comparação simbólica com o Lean.
+5. O [segundo harness](cbmc/boundary_harness.c) usa referências aritméticas independentes. Compara `sfz_choose_worker` com a ocupação em doze avos e a distância na rotação. Para `sfz_get32` e `sfz_write32`, compara octetos em base 256, posição, truncamento e o limite de 1.000.000 do escritor. Os campos cabem em uma transferência. Qualquer acesso a I/O nessa verificação falha. O limite geral é 5 e os laços de transferência têm limite 2, contando a saída. As duas verificações mantêm as asserções de desenrolamento. Os tipos básicos, `memcpy` e `memcmp` são modelados.
 
 O gerador, a codificação, os compiladores, a semântica das ferramentas e a correspondência entre os tipos modelados e a ABI fazem parte das hipóteses.
 
-## Resultados que mudaram a implementação
+## Casos de regressão
 
-- Em `diagnosis 19` e `diagnosis 23`, uma saída estava ausente e a outra alterada. O diagnóstico combinava o caminho da primeira com o motivo da segunda. O motor preserva agora a primeira divergência reparável. Uma incompatibilidade posterior de ação ou histórico ainda impede o reparo do grupo.
-- Em `host 66` e `host 67`, a declaração de um executor fixo aceitava respectivamente `-` e um espaço como host. O executor os recusava. A declaração passou a usar o mesmo predicado do transporte.
-- A lei `scope_counterexample` mostra por que o escopo sem vínculo não serve como ponte transitiva. Os escopos 1 e 2 são individualmente compatíveis com 0, mas incompatíveis entre si. Cada reuso deve avaliar o par efetivo.
+- `diagnosis 19` e `diagnosis 23` combinam uma saída ausente e outra alterada. O motivo e o caminho devem apontar para a primeira divergência reparável. Uma incompatibilidade posterior de ação ou histórico impede o reparo do grupo.
+- `host 66` e `host 67` verificam que a declaração e o transporte rejeitam tanto `-` quanto um espaço como host.
+- `scope_counterexample` mostra por que o escopo sem vínculo não serve como ponte transitiva. Os escopos 1 e 2 são individualmente compatíveis com 0, mas incompatíveis entre si.
 
 ## Reprodução
 
-Execute na raiz do repositório. O diretório de trabalho dos casos e as tabelas são temporários.
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-formal-suite.ps1
-```
-
-Em Linux, com Lean 4.37.1, CBMC 6.11.0 e GCC disponíveis no PATH, execute `python3 tools/verify_v3.py`. No GitHub Actions, escolha `formal` no workflow SFBuild V3. Uma divergência imprime os primeiros contraexemplos com família, índice e valores de cada lado.
+[Prepare Lean e CBMC](../../docs/desenvolvimento.md#lean-e-cbmc) e execute `python tools/check.py formal` na raiz do repositório. Em Linux, use `python3`. No GitHub Actions, escolha `formal`. As tabelas e os diretórios de trabalho são temporários. Uma divergência imprime os primeiros contraexemplos com família, índice e valores de cada lado.
 
 ## Obrigações abertas
 

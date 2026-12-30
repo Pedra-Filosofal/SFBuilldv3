@@ -1,4 +1,4 @@
-"""Check V3 against its Lean specification and optionally run the Windows suite."""
+"""Run SFBuild checks in isolated directories using the current platform."""
 import argparse
 from collections import Counter
 import json
@@ -9,15 +9,22 @@ import subprocess as sp
 import sys
 import tempfile
 
+import toolchains
+
 root = Path(__file__).resolve().parents[1]
 
 
-def compile_test(work, source):
+def compile_test(work, source, cc="gcc"):
     directory = work / Path(source).stem
     directory.mkdir()
     exe = directory / "check.exe"
-    sp.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", root / "dist",
-            root / source, "-o", exe], cwd=directory, check=True)
+    if cc in ("cl", "clang-cl"):
+        command = [cc, "/nologo", "/std:c11", "/utf-8", "/D_CRT_SECURE_NO_WARNINGS",
+                   "/I", root / "dist", root / source, f"/Fe{exe}"]
+    else:
+        command = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", root / "dist",
+                   root / source, "-o", exe]
+    sp.run(command, cwd=directory, check=True)
     return exe
 
 
@@ -38,7 +45,7 @@ def symbolic_checks(work, vectors):
     table.write_text("".join(
         f"static const unsigned char lean_{name}[] = {{{','.join(map(str, values))}}};\n"
         for name, values in tables.items()), encoding="ascii")
-    sp.run([sys.executable, root / "tests/cbmc/check_core.py", table], check=True, timeout=240)
+    sp.run([sys.executable, root / "tests/formal/cbmc/check_core.py", table], check=True, timeout=240)
 
 
 def equivalence(work):
@@ -107,13 +114,17 @@ def equivalence(work):
                 print(f"| {name} | {count} |", file=summary)
 
 
-def windows_tests(work):
-    exe = compile_test(work, "tests/win32.c")
+def windows_tests(work, cc):
+    exe = compile_test(work, "tests/platform/win32.c", cc)
     sp.run([exe], cwd=exe.parent, check=True)
-    exe = compile_test(work, "tests/toolchains.c")
+    exe = compile_test(work, "tests/platform/toolchains.c", cc)
     for driver, commands in [("clang-cl", ("clang-cl", "llvm-lib", "lld-link")),
                              ("msvc", ("cl", "lib", "link"))]:
+        if cc in ("cl", "clang-cl") and cc != commands[0]:
+            continue
         if not all(shutil.which(cmd) for cmd in commands):
+            if cc == commands[0]:
+                sys.exit(f"Missing tools for {driver}: {', '.join(commands)}")
             print(f"Skipping {driver} (requires {', '.join(commands)})", flush=True)
             continue
         directory = work / driver
@@ -121,7 +132,9 @@ def windows_tests(work):
         print(f"Testing {driver}", flush=True)
         sp.run([exe, driver], cwd=directory, check=True, timeout=180)
 
-    exe = compile_test(work, "examples/hello/build.c")
+    if cc in ("cl", "clang-cl"):
+        return
+    exe = compile_test(work, "examples/hello/build.c", cc)
     shutil.copytree(root / "examples/hello/src", exe.parent / "src")
     env = dict(os.environ, CC="gcc")
 
@@ -140,17 +153,30 @@ def windows_tests(work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--windows", action="store_true")
+    parser.add_argument("suite", nargs="?", default="native",
+                        choices=("kernel", "native", "formal", "all"))
+    parser.add_argument("--cc", default="clang" if sys.platform == "darwin" else "gcc",
+                        help="C compiler for the kernel and native tests")
     args = parser.parse_args()
     sp.run([sys.executable, root / "tools/amalgamate.py", "--check"], check=True)
     with tempfile.TemporaryDirectory(prefix="sf3-") as tmp:
-        work = Path(tmp)
-        equivalence(work)
-        exe = compile_test(work, "tests/v3/kernel.c")
+        work = Path(tmp).resolve()
+        exe = compile_test(work, "tests/kernel.c", args.cc)
         sp.run([exe], cwd=exe.parent, check=True)
-        print("Formal suite OK", flush=True)
-        if args.windows:
-            windows_tests(work)
+        if args.suite in ("native", "all"):
+            if os.name == "nt":
+                windows_tests(work, args.cc)
+            elif sys.platform == "darwin":
+                for name in ("api", "workers", "certificates"):
+                    exe = compile_test(work, f"tests/integration/{name}.c", args.cc)
+                    sp.run([exe], cwd=exe.parent, check=True)
+            else:
+                sp.run([sys.executable, root / "tests/run.py"], cwd=root, check=True,
+                       env=dict(os.environ, CC=args.cc))
+        if args.suite in ("formal", "all"):
+            toolchains.activate()
+            equivalence(work)
+            print("Formal suite OK", flush=True)
 
 
 if __name__ == "__main__":
