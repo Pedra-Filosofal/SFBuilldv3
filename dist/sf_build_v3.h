@@ -342,6 +342,18 @@ bool sf_certificate_save(const SF_Certificate *, const char *path);
 bool sf_certificate_load(const char *path, SF_Certificate **out);
 void sf_certificate_free(SF_Certificate *);
 
+/* Optional CLI features. A recipe source opts into rebuilding the local
+   driver. Recipe flags are independent of application flags. */
+typedef struct {
+    const char *source, *compiler;
+    const char *const *flags, *const *inputs;
+    SF_Driver driver;
+} SF_Recipe;
+typedef struct {
+    const char *name;
+    const char *const *argv; /* {app} or {app:name} expands to an executable */
+} SF_Test;
+#define SF_TESTS(a) .tests = (a), .test_count = SF_COUNT_OF(a)
 /* Native targets. Declare mutable source namespaces in roots,
    include search paths in includes, and generated headers in unit.inputs.
    NULL-terminated libraries are ordered file paths, including other targets. */
@@ -364,6 +376,8 @@ typedef struct SF_NativeTarget {
     /* Direct library references in link order, before external libraries.
        Each pointer must address an element of this project's targets array. */
     const struct SF_NativeTarget *const *links;
+    const char *name;               /* optional CLI alias */
+    const char *const *source_dirs; /* recursively discover .c files on each build */
 } SF_NativeTarget;
 #define SF_LINKS(...) ((const SF_NativeTarget *const[]){__VA_ARGS__, NULL})
 typedef struct {
@@ -373,6 +387,9 @@ typedef struct {
     const char *const *roots, *const *includes, *const *environment;
     const SF_Task *tasks; /* optional custom tasks in the same graph */
     size_t task_count;
+    SF_Recipe recipe;
+    const SF_Test *tests;
+    size_t test_count;
 } SF_Native;
 SF_Report sf_native_build(const SF_Native *project, SF_Request request);
 /* Inspect translated declarations before execution. All pointers into the
@@ -380,18 +397,41 @@ SF_Report sf_native_build(const SF_Native *project, SF_Request request);
 typedef SF_Result (*SF_ConfigVisitor)(const SF_Config *config, void *user);
 SF_Result sf_native_visit(const SF_Native *project, SF_ConfigVisitor visitor, void *user);
 
-/* Optional CLI features. A recipe source opts into rebuilding the local
-   driver. Recipe flags are independent of application flags. */
+/* Incremental declaration API. Zero-initialize and keep the builder at a stable
+   address. Helpers copy their strings. The fields supplied directly by the caller
+   (including tasks and toolchain) are borrowed until the last build. */
+typedef struct SF_Target SF_Target;
 typedef struct {
-    const char *source, *compiler;
-    const char *const *flags, *const *inputs;
-    SF_Driver driver;
-} SF_Recipe;
-typedef struct {
-    const char *name;
-    const char *const *argv; /* {app} expands to the built executable */
-} SF_Test;
-#define SF_TESTS(a) .tests = (a), .test_count = SF_COUNT_OF(a)
+    const char *state; /* default .sf-v3/native */
+    SF_Toolchain toolchain;
+    SF_Recipe recipe;
+    const char *const *roots, *const *environment;
+    const SF_Task *tasks;
+    size_t task_count;
+    SF_Arena storage;
+    SF_Target *first, *last;
+    size_t count, test_count;
+    struct sfz_TestNode *tests, *last_test;
+    const char *error;
+} SF_Builder;
+SF_Target *sf_executable(SF_Builder *builder, const char *name);
+SF_Target *sf_library(SF_Builder *builder, const char *name);
+SF_Target *sf_shared_library(SF_Builder *builder, const char *name);
+void sf_target_output(SF_Target *target, const char *path);
+void sf_sources_add(SF_Target *target, const char *directory);
+void sf_source(SF_Target *target, const char *file);
+void sf_unit(SF_Target *target, SF_Unit unit);
+void sf_include(SF_Target *target, const char *directory);
+void sf_target_flags(SF_Target *target, const char *const *flags);
+void sf_target_link_flags(SF_Target *target, const char *const *flags);
+#define sf_flags(target, ...) sf_target_flags((target), SF_ARGS(__VA_ARGS__))
+#define sf_link_flags(target, ...) sf_target_link_flags((target), SF_ARGS(__VA_ARGS__))
+void sf_link(SF_Target *consumer, SF_Target *library);
+void sf_test(SF_Builder *builder, const char *name, SF_Target *app);
+void sf_test_args(SF_Builder *builder, const char *name, SF_Target *app, const char *const *args);
+SF_Report sf_builder_build(SF_Builder *builder, SF_Request request);
+void sf_builder_free(SF_Builder *builder);
+
 /* C project adapter. GNU, MSVC and clang-cl drivers. All libraries affecting the link
    belong in libraries, all extra include roots in includes. */
 typedef struct {
@@ -408,6 +448,9 @@ typedef struct {
 SF_Report sf_project(SF_Project project, SF_Request request);
 #ifdef SF_BUILD_CLI
 int sf_project_main(int argc, char **argv, SF_Project project);
+int sf_native_main(int argc, char **argv, const SF_Native *project);
+/* Consumes and releases the builder on return, including usage errors. */
+int sf_builder_main(int argc, char **argv, SF_Builder *builder);
 #endif
 
 /* ---------------- system_api ---------------- */
@@ -7014,6 +7057,8 @@ typedef struct {
     SF_Config cfg;
     char *cc;
     bool *unbounded;
+    size_t custom;
+    const SF_NativeTarget **links; /* CLI metadata for link and archive tasks */
 } sfz_Project;
 static void sfz_project_free(sfz_Project *p) {
     sf_paths_free(&p->sources);
@@ -7121,6 +7166,13 @@ static bool sfz_native_roots(sfz_Project *p, const SF_Native *pr, const SF_Reque
     size_t unit = 0;
     for (size_t i = 0; ok && i < pr->count; i++) {
         const SF_NativeTarget *t = pr->targets + i;
+        for (size_t j = 0; t->source_dirs && t->source_dirs[j]; j++)
+            if (!sfz_add_root(&roots, t->source_dirs[j], r)) {
+                ok = false;
+                break;
+            }
+        if (!ok)
+            break;
         roots.unbounded = common;
         bool cl = t->toolchain.driver != SF_DRIVER_GNU;
         ok = sfz_flag_roots(&roots, t->toolchain.compile_flags, cl, r) &&
@@ -7289,8 +7341,8 @@ static bool sfz_validate_target(const SF_Native *pr, size_t i, size_t remaining,
                 "targets[%zu].links[%zu] requires a different library and a non-archive consumer",
                 i, j);
     }
-    if (r->mode != SF_CLEAN && !t->unit_count && !sfz_len(t->libraries) &&
-        !(t->links && t->links[0]))
+    if (r->mode != SF_CLEAN && !t->unit_count && !(t->source_dirs && t->source_dirs[0]) &&
+        !sfz_len(t->libraries) && !(t->links && t->links[0]))
         return sfz_declaration(r, SIZE_MAX, path, "targets[%zu] expected at least one %s, got none",
                                i, t->kind == SF_ARCHIVE ? "unit" : "unit or library");
     for (size_t j = 0; j < t->unit_count; j++) {
@@ -7308,7 +7360,7 @@ static bool sfz_validate_target(const SF_Native *pr, size_t i, size_t remaining,
     }
     return true;
 }
-static bool sfz_native_init(sfz_Project *p, const SF_Native *pr, const SF_Request *r) {
+static bool sfz_native_check(const SF_Native *pr, const SF_Request *r, size_t *count) {
     if (!pr)
         return sfz_declaration(r, SIZE_MAX, NULL, "expected an SF_Native project, got NULL");
     if (!sfz_path(pr->state))
@@ -7334,6 +7386,84 @@ static bool sfz_native_init(sfz_Project *p, const SF_Native *pr, const SF_Reques
             return false;
         n += t->unit_count + 1;
     }
+    sfz_Map names = {0};
+    for (size_t i = 0; i < pr->count; i++) {
+        const char *name = pr->targets[i].name;
+        if (name && (!sfz_nonempty(name) || !sfz_insert(&names, name, i))) {
+            free(names.v);
+            return sfz_declaration(r, SIZE_MAX, name, "target names must be nonempty and unique");
+        }
+    }
+    for (size_t i = 0; i < pr->count; i++) {
+        size_t j = sfz_lookup(&names, pr->targets[i].output);
+        if (j != SIZE_MAX && j != i) {
+            free(names.v);
+            return sfz_declaration(r, SIZE_MAX, pr->targets[i].output,
+                                   "target name conflicts with another output");
+        }
+    }
+    free(names.v);
+    *count = n;
+    return true;
+}
+/* Discover into the round arena. The declaration remains immutable across watch,
+   repeated API calls, and clean after a source directory has disappeared. */
+static bool sfz_native_scan(SF_Arena *a, SF_Native *pr, size_t *count, const SF_Request *r) {
+    SF_NativeTarget *copy = NULL;
+    for (size_t i = 0; i < pr->count; i++) {
+        const SF_NativeTarget *t = pr->targets + i;
+        if (!t->source_dirs || !t->source_dirs[0])
+            continue;
+        SF_Cmd sources = {.arena = a};
+        for (size_t j = 0; t->source_dirs[j]; j++) {
+            const char *dir = t->source_dirs[j];
+            if (!sfz_path(dir))
+                return sfz_declaration(r, SIZE_MAX, dir, "expected a canonical source directory");
+            if (r->mode == SF_CLEAN)
+                continue;
+            SF_Paths files = {0};
+            if (!sf_sources(dir, ".c", true, &files))
+                return sfz_declaration(r, SIZE_MAX, dir, "cannot read source directory for %s",
+                                       t->output);
+            if (files.n > SFZ_MAX - *count) {
+                sf_paths_free(&files);
+                return sfz_declaration(r, SIZE_MAX, dir, "too many source files");
+            }
+            *count += files.n;
+            for (size_t k = 0; k < files.n; k++)
+                sf_cmd_append(&sources, sf_arena_strdup(a, files.v[k]));
+            sf_paths_free(&files);
+        }
+        if (r->mode == SF_CLEAN)
+            continue;
+        if (!sources.count && !t->unit_count && !sfz_len(t->libraries) &&
+            !(t->links && t->links[0]))
+            return sfz_declaration(r, SIZE_MAX, t->output, "sources expected at least one .c file");
+        if (!copy) {
+            copy = SF_ARRAY(a, SF_NativeTarget, pr->count);
+            memcpy(copy, pr->targets, pr->count * sizeof *copy);
+        }
+        SF_Unit *units = SF_ARRAY(a, SF_Unit, t->unit_count + sources.count);
+        if (t->unit_count)
+            memcpy(units, t->units, t->unit_count * sizeof *units);
+        for (size_t j = 0; j < sources.count; j++)
+            units[t->unit_count + j].source = sources.argv[j];
+        copy[i].unit_count += sources.count;
+        copy[i].units = units;
+    }
+    if (copy)
+        pr->targets = copy;
+    return true;
+}
+static bool sfz_native_init(sfz_Project *p, const SF_Native *pr, const SF_Request *r) {
+    size_t n;
+    if (!sfz_native_check(pr, r, &n))
+        return false;
+    SF_Native scanned = *pr;
+    if (!sfz_native_scan(&p->storage, &scanned, &n, r))
+        return false;
+    pr = &scanned;
+    p->custom = pr->task_count;
     p->cfg = (SF_Config){.state = pr->state, .environment = pr->environment};
     p->unbounded = sfz_alloc(&p->storage, (n + 1) * sizeof(bool), _Alignof(bool));
     if (!sfz_native_roots(p, pr, r))
@@ -7392,8 +7522,22 @@ static bool sfz_native_init(sfz_Project *p, const SF_Native *pr, const SF_Reques
 SF_Report sf_native_build(const SF_Native *project, SF_Request r) {
     sfz_Project p = {0};
     SF_Report report = {.result = SF_ERROR};
-    if (sfz_native_init(&p, project, &r))
+    if (sfz_native_init(&p, project, &r)) {
+        if (r.targets) {
+            sfz_Map names = {0};
+            for (size_t i = 0; i < project->count; i++)
+                if (project->targets[i].name)
+                    sfz_insert(&names, project->targets[i].name, i);
+            const char **paths = sfz_vector(&p.storage, sfz_len(r.targets));
+            for (size_t i = 0; r.targets[i]; i++) {
+                size_t j = sfz_lookup(&names, r.targets[i]);
+                paths[i] = j == SIZE_MAX ? r.targets[i] : project->targets[j].output;
+            }
+            free(names.v);
+            r.targets = paths;
+        }
         report = sf_build(&p.cfg, r);
+    }
     sfz_project_free(&p);
     return report;
 }
@@ -7483,6 +7627,272 @@ SF_Report sf_project(SF_Project project, SF_Request r) {
     if (sfz_project_init(&p, project, &r))
         report = sf_build(&p.cfg, r);
     sfz_project_free(&p);
+    return report;
+}
+
+/* ---------------- builder ---------------- */
+/* Stable handles and append-only declarations. Freeze into a separate arena so a
+   caller can extend a builder after sf_builder_build without retaining a graph. */
+typedef struct sfz_UnitNode {
+    struct sfz_UnitNode *next;
+    SF_Unit unit;
+} sfz_UnitNode;
+typedef struct sfz_LinkNode {
+    struct sfz_LinkNode *next;
+    SF_Target *lib;
+} sfz_LinkNode;
+typedef struct sfz_TestNode {
+    struct sfz_TestNode *next;
+    SF_Test test;
+} sfz_TestNode;
+struct SF_Target {
+    SF_Builder *owner;
+    SF_Target *next;
+    size_t index, unit_count;
+    const char *name, *output;
+    SF_TargetKind kind;
+    SF_Cmd dirs, flags, link_flags;
+    sfz_UnitNode *units, *last_unit;
+    sfz_LinkNode *links, *last_link;
+};
+static SF_Target *sfz_target(SF_Builder *b, const char *name, SF_TargetKind kind) {
+    if (!b)
+        return NULL;
+    if (!sfz_path(name) || strchr(name, '/') || strpbrk(name, "{}")) {
+        b->error = "expected a nonempty target name without directory components or braces";
+        return NULL;
+    }
+    SF_Target *t = SF_ARRAY(&b->storage, SF_Target, 1);
+    t->owner = b;
+    t->name = sf_arena_strdup(&b->storage, name);
+    t->kind = kind;
+    t->index = b->count++;
+    t->dirs.arena = t->flags.arena = t->link_flags.arena = &b->storage;
+    if (b->last)
+        b->last->next = t;
+    else
+        b->first = t;
+    b->last = t;
+    return t;
+}
+SF_Target *sf_executable(SF_Builder *b, const char *name) {
+    return sfz_target(b, name, SF_EXECUTABLE);
+}
+SF_Target *sf_library(SF_Builder *b, const char *name) {
+    return sfz_target(b, name, SF_ARCHIVE);
+}
+SF_Target *sf_shared_library(SF_Builder *b, const char *name) {
+    return sfz_target(b, name, SF_SHARED_LIBRARY);
+}
+void sf_target_output(SF_Target *t, const char *path) {
+    if (t) {
+        if (!sfz_path(path))
+            t->owner->error = "expected a canonical relative output path";
+        else
+            t->output = sf_arena_strdup(&t->owner->storage, path);
+    }
+}
+void sf_sources_add(SF_Target *t, const char *dir) {
+    if (!t)
+        return;
+    if (!sfz_path(dir))
+        t->owner->error = "expected a canonical relative source directory";
+    else
+        sf_cmd_append(&t->dirs, sf_arena_strdup(&t->owner->storage, dir));
+}
+void sf_unit(SF_Target *t, SF_Unit unit) {
+    if (!t)
+        return;
+    SF_Arena *a = &t->owner->storage;
+    sfz_UnitNode *node = SF_ARRAY(a, sfz_UnitNode, 1);
+    node->unit = (SF_Unit){.source = unit.source ? sf_arena_strdup(a, unit.source) : NULL,
+                           .object = unit.object ? sf_arena_strdup(a, unit.object) : NULL,
+                           .flags = unit.flags ? sf_arena_args(a, unit.flags) : NULL,
+                           .inputs = unit.inputs ? sf_arena_args(a, unit.inputs) : NULL};
+    if (t->last_unit)
+        t->last_unit->next = node;
+    else
+        t->units = node;
+    t->last_unit = node;
+    t->unit_count++;
+}
+void sf_source(SF_Target *t, const char *path) {
+    sf_unit(t, (SF_Unit){.source = path});
+}
+void sf_include(SF_Target *t, const char *dir) {
+    if (!t)
+        return;
+    if (!sfz_nonempty(dir))
+        t->owner->error = "expected a nonempty include directory";
+    else
+        sf_flags(t, "-I", dir);
+}
+static void sfz_copy_flags(SF_Cmd *cmd, const char *const *flags) {
+    for (size_t i = 0; flags && flags[i]; i++)
+        sf_cmd_append(cmd, sf_arena_strdup(cmd->arena, flags[i]));
+}
+void sf_target_flags(SF_Target *t, const char *const *flags) {
+    if (t)
+        sfz_copy_flags(&t->flags, flags);
+}
+void sf_target_link_flags(SF_Target *t, const char *const *flags) {
+    if (t)
+        sfz_copy_flags(&t->link_flags, flags);
+}
+void sf_link(SF_Target *t, SF_Target *lib) {
+    if (!t)
+        return;
+    if (!lib || lib == t || lib->owner != t->owner || lib->kind == SF_EXECUTABLE) {
+        t->owner->error = "sf_link requires another library in the same builder";
+        return;
+    }
+    sfz_LinkNode *edge = SF_ARRAY(&t->owner->storage, sfz_LinkNode, 1);
+    edge->lib = lib;
+    if (t->last_link)
+        t->last_link->next = edge;
+    else
+        t->links = edge;
+    t->last_link = edge;
+}
+void sf_test_args(SF_Builder *b, const char *name, SF_Target *app, const char *const *args) {
+    if (!b)
+        return;
+    if (!sfz_nonempty(name) || !app || app->owner != b || app->kind != SF_EXECUTABLE) {
+        b->error = "sf_test requires a name and an executable from the same builder";
+        return;
+    }
+    SF_Arena *a = &b->storage;
+    sfz_TestNode *node = SF_ARRAY(a, sfz_TestNode, 1);
+    SF_Cmd cmd = {.arena = a};
+    sf_cmd_append(&cmd, sf_arena_fmt(a, "{app:%s}", app->name));
+    sfz_copy_flags(&cmd, args);
+    node->test = (SF_Test){sf_arena_strdup(a, name), cmd.argv};
+    if (b->last_test)
+        b->last_test->next = node;
+    else
+        b->tests = node;
+    b->last_test = node;
+    b->test_count++;
+}
+void sf_test(SF_Builder *b, const char *name, SF_Target *app) {
+    sf_test_args(b, name, app, NULL);
+}
+void sf_builder_free(SF_Builder *b) {
+    if (b) {
+        sf_arena_free(&b->storage);
+        *b = (SF_Builder){0};
+    }
+}
+static const char *sfz_builder_output(SF_Arena *a, const SF_Target *t, SF_Driver driver) {
+    if (t->output)
+        return t->output;
+    if (t->kind == SF_ARCHIVE)
+        return sf_arena_fmt(a, driver == SF_DRIVER_GNU ? "bin/lib%s.a" : "bin/%s.lib", t->name);
+    if (t->kind == SF_SHARED_LIBRARY) {
+#ifdef __APPLE__
+        return sf_arena_fmt(a, "bin/lib%s.dylib", t->name);
+#elif defined(_WIN32)
+        return sf_arena_fmt(a, "bin/%s.dll", t->name);
+#else
+        return sf_arena_fmt(a, "bin/lib%s.so", t->name);
+#endif
+    }
+#ifdef _WIN32
+    return sf_arena_fmt(a, "bin/%s.exe", t->name);
+#else
+    return sf_arena_fmt(a, "bin/%s", t->name);
+#endif
+}
+/* Static libraries propagate their link requirements to the final linker.
+   Order consumers before providers, emitting a diamond's shared library once. */
+static bool sfz_builder_links(const SF_Builder *b, SF_NativeTarget *out, SF_Arena *a,
+                              const SF_Request *r) {
+    size_t *degree = SF_ARRAY(a, size_t, b->count);
+    SF_Target **queue = SF_ARRAY(a, SF_Target *, b->count);
+    size_t tail = 0;
+    for (SF_Target *t = b->first; t; t = t->next)
+        for (sfz_LinkNode *e = t->links; e; e = e->next)
+            degree[e->lib->index]++;
+    for (SF_Target *t = b->first; t; t = t->next)
+        if (!degree[t->index])
+            queue[tail++] = t;
+    for (size_t i = 0; i < tail; i++)
+        for (sfz_LinkNode *e = queue[i]->links; e; e = e->next)
+            if (!--degree[e->lib->index])
+                queue[tail++] = e->lib;
+    if (tail != b->count)
+        return sfz_error(r, SF_DIAG_ORDER, SIZE_MAX, NULL, "library dependency cycle");
+    for (SF_Target *t = b->first; t; t = t->next) {
+        if (t->kind == SF_ARCHIVE || !t->links)
+            continue;
+        queue[0] = t;
+        tail = 1;
+        for (size_t i = 0; i < tail; i++) {
+            if (i && queue[i]->kind != SF_ARCHIVE)
+                continue;
+            for (sfz_LinkNode *e = queue[i]->links; e; e = e->next)
+                if (!degree[e->lib->index]++)
+                    queue[tail++] = e->lib;
+        }
+        const char **libs = sfz_vector(a, tail - 1);
+        size_t n = 1;
+        for (size_t i = 0; i < n; i++) {
+            if (i && queue[i]->kind != SF_ARCHIVE)
+                continue;
+            for (sfz_LinkNode *e = queue[i]->links; e; e = e->next)
+                if (!--degree[e->lib->index]) {
+                    libs[n - 1] = out[e->lib->index].output;
+                    queue[n++] = e->lib;
+                }
+        }
+        out[t->index].libraries = libs;
+    }
+    return true;
+}
+static bool sfz_builder_native(const SF_Builder *b, SF_Native *native, SF_Arena *a,
+                               const SF_Request *r, SF_Driver driver) {
+    if (!b || b->error || b->count > SFZ_MAX || b->test_count > SFZ_MAX)
+        return sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, NULL,
+                         b && b->error ? b->error : "invalid builder or too many targets or tests");
+    SF_NativeTarget *out = SF_ARRAY(a, SF_NativeTarget, b->count);
+    SF_Test *tests = SF_ARRAY(a, SF_Test, b->test_count);
+    *native = (SF_Native){.state = b->state ? b->state : ".sf-v3/native",
+                          .targets = out,
+                          .count = b->count,
+                          .roots = b->roots,
+                          .environment = b->environment,
+                          .tasks = b->tasks,
+                          .task_count = b->task_count,
+                          .recipe = b->recipe,
+                          .tests = tests,
+                          .test_count = b->test_count};
+    size_t k = 0;
+    for (sfz_TestNode *node = b->tests; node; node = node->next)
+        tests[k++] = node->test;
+    for (SF_Target *t = b->first; t; t = t->next) {
+        SF_Unit *units = SF_ARRAY(a, SF_Unit, t->unit_count);
+        k = 0;
+        for (sfz_UnitNode *node = t->units; node; node = node->next)
+            units[k++] = node->unit;
+        out[t->index] = (SF_NativeTarget){.name = t->name,
+                                          .kind = t->kind,
+                                          .output = sfz_builder_output(a, t, driver),
+                                          .toolchain = b->toolchain,
+                                          .source_dirs = t->dirs.argv,
+                                          .units = units,
+                                          .unit_count = t->unit_count,
+                                          .flags = t->flags.argv,
+                                          .link_flags = t->link_flags.argv};
+    }
+    return sfz_builder_links(b, out, a, r);
+}
+SF_Report sf_builder_build(SF_Builder *b, SF_Request r) {
+    SF_Arena a = {0};
+    SF_Native native;
+    SF_Report report = {.result = SF_ERROR};
+    if (sfz_builder_native(b, &native, &a, &r, b ? b->toolchain.driver : SF_DRIVER_GNU))
+        report = sf_native_build(&native, r);
+    sf_arena_free(&a);
     return report;
 }
 
@@ -7638,51 +8048,14 @@ static bool sfz_certificate_path(const SF_Config *cfg, const char *p) {
     }
     return true;
 }
-static int sfz_certificate_cli(SF_Project p, SF_Request r, bool issue, const char *path, bool json,
-                               bool quiet) {
-    sfz_Project built = {0};
-    SF_Certificate *cert = NULL;
-    SF_Result result = SF_ERROR;
-    r.mode = SF_PLAN;
-    if (!sfz_project_init(&built, p, &r))
-        goto done;
-    if (issue) {
-        if (!sfz_certificate_path(&built.cfg, path)) {
-            sfz_error(&r, SF_DIAG_CERTIFICATE, SIZE_MAX, path,
-                      "certificate conflicts with workspace");
-            goto done;
-        }
-        result = sf_certify(&built.cfg, r, &cert);
-        if (result == SF_REUSED && !sf_certificate_save(cert, path)) {
-            sfz_error(&r, SF_DIAG_CERTIFICATE, SIZE_MAX, path, "cannot publish certificate");
-            result = SF_ERROR;
-        }
-    } else if (sf_certificate_load(path, &cert))
-        result = sf_check_certificate(&built.cfg, r, cert);
-    else
-        sfz_error(&r, SF_DIAG_CERTIFICATE, SIZE_MAX, path, "invalid or missing certificate");
-done:
-    sf_certificate_free(cert);
-    sfz_project_free(&built);
-    const char *status = result == SF_PENDING ? "pending"
-                         : result == SF_ERROR ? "error"
-                         : issue              ? "issued"
-                                              : "valid";
-    if (json) {
-        fputs("{\"schema\":3,\"event\":\"certificate\",\"path\":", stderr);
-        sfz_json_string(stderr, path);
-        fprintf(stderr, ",\"status\":\"%s\",\"result\":%d}\n", status, result);
-    } else if (!quiet)
-        fprintf(stderr, "[sf3] certificate %s (%s)\n", path, status);
-    return result == SF_REUSED ? 0 : result == SF_PENDING ? 3 : 1;
-}
 
 /* ---------------- terminal ---------------- */
 /* Optional presentation layer. No command-line state escapes this call. */
 typedef struct {
     bool json, explain, quiet, query, why, verbose, doctor;
-    size_t position, waiting;
+    size_t position, waiting, custom;
     const SF_Config *cfg;
+    const SF_NativeTarget **links;
 } sfz_Display;
 static double sfz_clock_ms(void) {
 #ifdef _WIN32
@@ -7749,7 +8122,9 @@ static const char *sfz_label(const sfz_Display *d, size_t i, const char *fallbac
     if (!d->cfg || i >= d->cfg->count)
         return fallback;
     const SF_Task *t = d->cfg->tasks + i;
-    return t->policy.discovery != SF_DEP_NONE ? t->inputs[0] : t->output;
+    return i >= d->custom && t->policy.discovery != SF_DEP_NONE ? t->inputs[0]
+           : t->output                                          ? t->output
+                                                                : t->outputs[0].path;
 }
 static const char *sfz_why_text(const SF_Explanation *x) {
     switch (x->reason) {
@@ -7874,7 +8249,11 @@ static void sfz_display(void *user, const SF_Event *e) {
                e->task < d->cfg->count) {
         const SF_Task *t = d->cfg->tasks + e->task;
         fprintf(stderr, "[sf3] [%zu/%zu] %-4s %s\n", d->position, e->total,
-                t->policy.discovery == SF_DEP_NONE ? "LINK" : "CC", sfz_label(d, e->task, e->path));
+                e->task < d->custom                                                      ? "TASK"
+                : d->links && d->links[e->task] && d->links[e->task]->kind == SF_ARCHIVE ? "AR"
+                : t->policy.discovery == SF_DEP_NONE                                     ? "LINK"
+                                                                                         : "CC",
+                sfz_label(d, e->task, e->path));
     } else if (warning ||
                (!d->quiet && (d->explain || e->kind == SF_EV_START || e->kind == SF_EV_PLAN ||
                               e->kind == SF_EV_RESTORE || e->kind == SF_EV_REMOVE))) {
@@ -7918,6 +8297,217 @@ static int sfz_usage(sfz_Display *display, const char *message, const char *valu
                         .code = 2};
     sfz_display(display, &e);
     return 2;
+}
+
+/* ---------------- cli_model ---------------- */
+/* Keep profile and tool overrides separate from the caller's declarations.
+   All commands lower the same view, including queries and certificates. */
+typedef struct {
+    const SF_Native *native;
+    const char *prefix;
+} sfz_Front;
+static const char **sfz_flags(SF_Arena *a, const char *const *base, const char *const *extra) {
+    SF_Cmd flags = {.arena = a};
+    sf_cmd_extend(&flags, base);
+    sf_cmd_extend(&flags, extra);
+    return flags.argv;
+}
+static int sfz_profile_flags(SF_Arena *a, sfz_Display *d, const char *profile, SF_Driver driver,
+                             const char *const **flags, const char *const **link_flags) {
+    bool cl = driver != SF_DRIVER_GNU;
+    if (!strcmp(profile, "debug"))
+        *flags = sfz_flags(a, *flags, cl ? SF_ARGS("/Od", "/Z7") : SF_ARGS("-O0", "-g"));
+    else if (!strcmp(profile, "release"))
+        *flags = sfz_flags(a, *flags, cl ? SF_ARGS("/O2", "/DNDEBUG") : SF_ARGS("-O2", "-DNDEBUG"));
+    else if (!strcmp(profile, "size"))
+        *flags = sfz_flags(a, *flags, cl ? SF_ARGS("/O1", "/DNDEBUG") : SF_ARGS("-Os", "-DNDEBUG"));
+    else if (!strcmp(profile, "sanitize")) {
+        if (cl)
+            return sfz_usage(d, "--profile=sanitize requires --driver=gnu", NULL);
+        *flags = sfz_flags(
+            a, *flags,
+            SF_ARGS("-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"));
+        if (link_flags)
+            *link_flags = sfz_flags(a, *link_flags, SF_ARGS("-fsanitize=address,undefined"));
+    } else if (strcmp(profile, "default"))
+        return sfz_usage(d, "--profile expected default, debug, release, size or sanitize",
+                         profile);
+    return 0;
+}
+static bool sfz_named(const SF_NativeTarget *t, const char *s) {
+    return (t->name && !strcmp(s, t->name)) || (t->output && !strcmp(s, t->output));
+}
+static bool sfz_known_name(const SF_Native *native, const SF_Builder *b, const char *name) {
+    if (native && native->targets && native->count <= SFZ_MAX)
+        for (size_t i = 0; i < native->count; i++)
+            if (sfz_named(native->targets + i, name))
+                return true;
+    for (SF_Target *t = b ? b->first : NULL; t; t = t->next)
+        if (!strcmp(t->name, name) || (t->output && !strcmp(t->output, name)))
+            return true;
+    return false;
+}
+static int sfz_native_options(sfz_Front *front, SF_Project *p, SF_Arena *a, sfz_Display *d,
+                              const SF_Request *r, bool driver, const char *profile) {
+    const SF_Native *pr = front->native;
+    size_t n;
+    if (!sfz_native_check(pr, r, &n))
+        return 1;
+    bool variant = strcmp(profile, "default") != 0;
+    p->state = pr->state;
+    if (!variant && !driver && !p->cc && !p->toolchain.linker && !p->toolchain.identity)
+        return 0;
+    if (variant) {
+        const char *const *unused = NULL;
+        if (sfz_profile_flags(a, d, profile, SF_DRIVER_GNU, &unused, NULL))
+            return 2;
+        p->state = sf_arena_fmt(a, "%s.%s", pr->state, profile);
+        front->prefix = sfz_arena_string(a, p->state, ".out");
+    }
+    SF_Native *copy = SF_ARRAY(a, SF_Native, 1);
+    *copy = *pr;
+    SF_NativeTarget *targets = SF_ARRAY(a, SF_NativeTarget, pr->count);
+    copy->targets = targets;
+    for (size_t i = 0; i < pr->count; i++) {
+        SF_NativeTarget *t = targets + i;
+        *t = pr->targets[i];
+        if (t->links) {
+            size_t count = 0;
+            while (t->links[count])
+                count++;
+            const SF_NativeTarget **refs = SF_ARRAY(a, const SF_NativeTarget *, count + 1);
+            for (size_t j = 0; j < count; j++)
+                refs[j] = targets + (t->links[j] - pr->targets);
+            t->links = refs;
+        }
+        if (driver)
+            t->toolchain.driver = p->toolchain.driver;
+        if (p->cc)
+            t->cc = p->cc;
+        if (p->toolchain.linker && t->kind != SF_ARCHIVE)
+            t->linker = p->toolchain.linker;
+        if (p->toolchain.identity)
+            t->toolchain.identity = p->toolchain.identity;
+        if (sfz_profile_flags(a, d, profile, t->toolchain.driver, &t->flags,
+                              t->kind == SF_ARCHIVE ? NULL : &t->link_flags))
+            return 2;
+    }
+    front->native = copy;
+    return 0;
+}
+/* Map actual declared products, never arbitrary strings embedded in flags.
+   Generated C and headers stay in the same relative directory. */
+static const char *const *sfz_rebase_list(SF_Arena *a, const char *const *items, const sfz_Graph *g,
+                                          const char **paths, const SF_Config *cfg, size_t task) {
+    if (!items)
+        return NULL;
+    const char **list = sfz_vector(a, sfz_len(items));
+    for (size_t i = 0; items[i]; i++) {
+        size_t j = sfz_lookup(&g->producer, items[i]);
+        if (j != SIZE_MAX && cfg &&
+            !sfz_declared(&(SF_Context){.cfg = cfg, .graph = g}, task, items[i]))
+            j = SIZE_MAX;
+        list[i] = j == SIZE_MAX ? items[i] : paths[j];
+    }
+    return list;
+}
+static bool sfz_cli_load(sfz_Project *built, SF_Project p, sfz_Front front, const SF_Request *r) {
+    if (!front.native)
+        return sfz_project_init(built, p, r);
+    if (!sfz_native_init(built, front.native, r))
+        return false;
+    if (front.native->count) {
+        built->links = SF_ARRAY(&built->storage, const SF_NativeTarget *, built->cfg.count);
+        size_t k = 0;
+        for (size_t i = built->custom; i < built->cfg.count; i++)
+            if (built->cfg.tasks[i].policy.discovery == SF_DEP_NONE)
+                built->links[i] = front.native->targets + k++;
+    }
+    if (!front.prefix && !built->custom)
+        return true;
+    SF_Config *cfg = &built->cfg;
+    if (!cfg->count) {
+        cfg->state = p.state;
+        return true;
+    }
+    sfz_Graph g = {0};
+    SF_Request check = *r;
+    check.targets = NULL;
+    bool ok = sfz_declare(cfg, &check, &g);
+    if (ok && front.prefix) {
+        SF_Arena *a = &built->storage;
+        const char **paths = sfz_vector(a, g.products);
+        for (size_t j = 0; j < g.products; j++)
+            paths[j] = sf_arena_join(a, front.prefix, g.out[j].path);
+        SF_Task *tasks = (SF_Task *)cfg->tasks; /* owned by the round arena */
+        for (size_t i = 0; i < cfg->count; i++) {
+            SF_Task *t = tasks + i;
+            if (t->output)
+                t->output = paths[g.first[i]];
+            else {
+                SF_Output *outputs = SF_ARRAY(a, SF_Output, t->output_count);
+                for (size_t j = 0; j < t->output_count; j++)
+                    outputs[j] = (SF_Output){paths[g.first[i] + j], t->outputs[j].kind};
+                t->outputs = outputs;
+            }
+            t->argv = sfz_rebase_list(a, t->argv, &g, paths, cfg, i);
+            t->inputs = sfz_rebase_list(a, t->inputs, &g, paths, NULL, i);
+        }
+        cfg->state = p.state;
+    }
+    sfz_graph_free(&g);
+    return ok;
+}
+static const char *sfz_cli_path(SF_Arena *a, sfz_Front front, const char *path) {
+    return front.prefix ? sf_arena_join(a, front.prefix, path) : path;
+}
+static const char *sfz_program(SF_Arena *a, sfz_Front front, SF_Project p, const char *name) {
+    if (!front.native)
+        return !name || !strcmp(p.name, name) || !strcmp(p.output, name) ? p.output : NULL;
+    const SF_NativeTarget *only = NULL;
+    size_t n = 0;
+    for (size_t i = 0; i < front.native->count; i++) {
+        const SF_NativeTarget *t = front.native->targets + i;
+        if (t->kind != SF_EXECUTABLE)
+            continue;
+        if (name && sfz_named(t, name))
+            return sfz_cli_path(a, front, t->output);
+        n++;
+        only = t;
+    }
+    return !name && n == 1 ? sfz_cli_path(a, front, only->output) : NULL;
+}
+static int sfz_test_programs(SF_Arena *a, sfz_Front front, SF_Project *p, SF_Request *r,
+                             sfz_Display *d) {
+    SF_Test *tests = SF_ARRAY(a, SF_Test, p->test_count);
+    SF_Cmd targets = {.arena = a};
+    bool all = false;
+    for (size_t i = 0; i < p->test_count; i++) {
+        const SF_Test *t = p->tests + i;
+        const char **args = sfz_vector(a, sfz_len(t->argv));
+        bool bound = false;
+        for (size_t j = 0; t->argv[j]; j++) {
+            const char *arg = t->argv[j];
+            size_t n = strlen(arg);
+            bool named = n > 6 && !strncmp(arg, "{app:", 5) && arg[n - 1] == '}';
+            if (named || !strcmp(arg, "{app}")) {
+                const char *name = named ? sfz_slice_in(a, arg + 5, n - 6) : NULL;
+                const char *program = sfz_program(a, front, *p, name);
+                if (!program)
+                    return sfz_usage(d, "test needs a unique executable, use {app:name}", t->name);
+                sf_cmd_append(&targets, program);
+                arg = sf_arena_join(a, ".", program);
+                bound = true;
+            }
+            args[j] = arg;
+        }
+        tests[i] = (SF_Test){t->name, args};
+        all |= !bound;
+    }
+    if (!all && front.native)
+        r->targets = targets.argv;
+    p->tests = tests;
+    return 0;
 }
 
 /* ---------------- recipe ---------------- */
@@ -8158,20 +8748,36 @@ static bool sfz_doctor_tool(const SF_Request *r, const char *label, const char *
     free(path);
     return true;
 }
-static int sfz_doctor(SF_Project p, const SF_Request *r) {
+static int sfz_doctor(SF_Project p, sfz_Front front, const SF_Request *r) {
     sfz_Project built = {0};
     printf("SFBuild      %s\nCPU slots    %zu\nState        %s\n", SF_BUILD_VERSION, sf_cpu_count(),
            p.state);
-    bool ok = sfz_project_init(&built, p, r);
+    bool ok = sfz_cli_load(&built, p, front, r);
     if (ok) {
         const SF_Config *cfg = &built.cfg;
-        printf("Sources      %zu\nOutput       %s\n", built.sources.n, p.output);
-        const char *cc = cfg->tasks[0].argv[0], *ld = cfg->tasks[cfg->count - 1].argv[0];
-        ok = sfz_doctor_tool(r, "Compiler", cc);
-        if (!strcmp(cc, ld))
-            puts("Linker       uses compiler");
-        else if (!sfz_doctor_tool(r, "Linker", ld))
-            ok = false;
+        size_t sources = 0;
+        sfz_Map tools = {0};
+        for (size_t i = 0; i < cfg->count; i++) {
+            const SF_Task *t = cfg->tasks + i;
+            bool compile = i >= built.custom && t->policy.discovery != SF_DEP_NONE;
+            sources += compile;
+            bool archive = built.links && built.links[i] && built.links[i]->kind == SF_ARCHIVE;
+            const char *label = i < built.custom ? "Task tool"
+                                : compile        ? "Compiler"
+                                : archive        ? "Archiver"
+                                                 : "Linker";
+            if (sfz_insert(&tools, t->argv[0], i)) {
+                if (!sfz_doctor_tool(r, label, t->argv[0]))
+                    ok = false;
+            } else if (!front.native && !compile)
+                puts("Linker       uses compiler");
+            if (i >= built.custom && !compile) {
+                const char *name = built.links ? built.links[i]->name : NULL;
+                printf("Output       %s%s%s\n", name ? name : "", name ? " -> " : "", t->output);
+            }
+        }
+        printf("Sources      %zu\n", sources);
+        free(tools.v);
         sfz_Graph g = {0};
         if (!sfz_declare(cfg, r, &g))
             ok = false;
@@ -8193,15 +8799,9 @@ static int sfz_doctor(SF_Project p, const SF_Request *r) {
 static int sfz_test_cli(const SF_Project *p, const SF_Request *r, sfz_Display *d) {
     int status = 0;
     size_t passed = 0, failed = 0;
-    char *app = sf_path_join(".", p->output);
     for (size_t i = 0; i < p->test_count; i++) {
         const SF_Test *t = p->tests + i;
-        size_t n = sfz_len(t->argv);
-        char **args = sf_priv_zero(n + 1, sizeof *args);
-        for (size_t j = 0; j < n; j++)
-            args[j] = !strcmp(t->argv[j], "{app}") ? app : (char *)t->argv[j];
-        int code = sfz_child(args, r);
-        free(args);
+        int code = sfz_child((char **)t->argv, r);
         if (d->json) {
             fputs("{\"schema\":3,\"event\":\"test\",\"name\":", stderr);
             sfz_json_string(stderr, t->name);
@@ -8220,7 +8820,6 @@ static int sfz_test_cli(const SF_Project *p, const SF_Request *r, sfz_Display *d
     if (!d->json && !d->quiet)
         fprintf(stderr, "[sf3] %zu passed, %zu failed, %zu skipped\n", passed, failed,
                 p->test_count - passed - failed);
-    free(app);
     return status;
 }
 
@@ -8235,11 +8834,12 @@ static const char *const sfz_topics[] = {
     "\nList products, inputs and discovered edges as JSON Lines.",
     "-- path\nShow products affected by a change to path.",
     "-- path\nList consumers of a given input.",
-    "[--fast] [--compdb] [-- arguments...]\nBuild and run the program, forwarding arguments and "
+    "[executable] [--fast] [--compdb] [-- arguments...]\nBuild and run the program, forwarding "
+    "arguments and "
     "exit status.",
     "[--fast] [--interval-ms=N] [--rounds=N] [targets...]\nPoll for changes. Default interval "
     "is 500 ms. Idle rounds are silent.",
-    "\nPrint all product paths as JSON strings. Pass one after -- to select it.",
+    "\nPrint all product paths as JSON strings. Use -v to see target names on stderr.",
     "\nPrint a compilation database to stdout. Use build --compdb to maintain "
     "compile_commands.json.",
     "--worker=HOST,SLOTS --executor-id=ID\nUse a trusted pool in a shared workspace. Repeat "
@@ -8328,8 +8928,7 @@ static int sfz_unknown_option(sfz_Display *d, const char *arg) {
 static int sfz_select_tests(SF_Project *p, SF_Arena *arena, sfz_Display *d,
                             const char *const *names, bool list) {
     if (!p->tests || !p->test_count)
-        return sfz_usage(d, "test requires SF_Project.tests, declare SF_Test entries with SF_TESTS",
-                         NULL);
+        return sfz_usage(d, "test requires declared tests, use SF_TESTS or sf_test", NULL);
     sfz_Map index = {0};
     int status = 0;
     for (size_t i = 0; i < p->test_count; i++) {
@@ -8380,6 +8979,44 @@ done:
     free(index.v);
     return status;
 }
+static int sfz_certificate_cli(SF_Project p, sfz_Front front, SF_Request r, bool issue,
+                               const char *path, bool json, bool quiet) {
+    sfz_Project built = {0};
+    SF_Certificate *cert = NULL;
+    SF_Result result = SF_ERROR;
+    r.mode = SF_PLAN;
+    if (!sfz_cli_load(&built, p, front, &r))
+        goto done;
+    if (issue) {
+        if (!sfz_certificate_path(&built.cfg, path)) {
+            sfz_error(&r, SF_DIAG_CERTIFICATE, SIZE_MAX, path,
+                      "certificate conflicts with workspace");
+            goto done;
+        }
+        result = sf_certify(&built.cfg, r, &cert);
+        if (result == SF_REUSED && !sf_certificate_save(cert, path)) {
+            sfz_error(&r, SF_DIAG_CERTIFICATE, SIZE_MAX, path, "cannot publish certificate");
+            result = SF_ERROR;
+        }
+    } else if (sf_certificate_load(path, &cert))
+        result = sf_check_certificate(&built.cfg, r, cert);
+    else
+        sfz_error(&r, SF_DIAG_CERTIFICATE, SIZE_MAX, path, "invalid or missing certificate");
+done:
+    sf_certificate_free(cert);
+    sfz_project_free(&built);
+    const char *status = result == SF_PENDING ? "pending"
+                         : result == SF_ERROR ? "error"
+                         : issue              ? "issued"
+                                              : "valid";
+    if (json) {
+        fputs("{\"schema\":3,\"event\":\"certificate\",\"path\":", stderr);
+        sfz_json_string(stderr, path);
+        fprintf(stderr, ",\"status\":\"%s\",\"result\":%d}\n", status, result);
+    } else if (!quiet)
+        fprintf(stderr, "[sf3] certificate %s (%s)\n", path, status);
+    return result == SF_REUSED ? 0 : result == SF_PENDING ? 3 : 1;
+}
 
 /* ---------------- cli ---------------- */
 static bool sfz_positive(const char *s, size_t *out) {
@@ -8396,12 +9033,6 @@ static bool sfz_positive(const char *s, size_t *out) {
     *out = n;
     return n != 0;
 }
-static const char **sfz_flags(SF_Arena *a, const char *const *base, const char *const *extra) {
-    SF_Cmd flags = {.arena = a};
-    sf_cmd_extend(&flags, base);
-    sf_cmd_extend(&flags, extra);
-    return flags.argv;
-}
 static bool sfz_write_db(sfz_Project *built, FILE *out, bool targets) {
     char *cwd = sf_cwd();
     bool ok = cwd != NULL;
@@ -8412,11 +9043,14 @@ static bool sfz_write_db(sfz_Project *built, FILE *out, bool targets) {
         for (size_t i = 0; i < built->cfg.count; i++) {
             const SF_Task *t = built->cfg.tasks + i;
             if (targets) {
-                sfz_json_string(out, t->output);
-                fputc('\n', out);
+                size_t n = t->output ? 1 : t->output_count;
+                for (size_t j = 0; j < n; j++) {
+                    sfz_json_string(out, t->output ? t->output : t->outputs[j].path);
+                    fputc('\n', out);
+                }
                 continue;
             }
-            if (t->policy.discovery == SF_DEP_NONE)
+            if (i < built->custom || t->policy.discovery == SF_DEP_NONE)
                 continue;
             if (!first)
                 fputs(",\n", out);
@@ -8495,30 +9129,66 @@ static bool sfz_update_db(sfz_Project *built, const SF_Request *r) {
     return ok ||
            sfz_error(r, SF_DIAG_OPERATION, SIZE_MAX, path, "cannot publish compilation database");
 }
-static SF_Report sfz_cli_build(SF_Project p, SF_Request r, sfz_Display *d, bool database) {
+static bool sfz_cli_targets(sfz_Project *built, SF_Project p, sfz_Front front, SF_Request *r) {
+    if (!r->targets)
+        return true;
+    SF_Arena *a = &built->storage;
+    const char **targets = sfz_vector(a, sfz_len(r->targets));
+    sfz_Map sources = {0}, products = {0}, aliases = {0};
+    bool ok = true;
+    size_t skip = front.prefix ? strlen(front.prefix) + 1 : 0;
+    for (size_t i = 0; i < built->cfg.count; i++) {
+        const SF_Task *t = built->cfg.tasks + i;
+        if (i >= built->custom && t->policy.discovery != SF_DEP_NONE) {
+            const char *src = t->inputs[0];
+            if (!sfz_insert(&sources, src, i))
+                sources.v[sfz_slot(&sources, src)].value = SIZE_MAX - 1;
+        }
+        size_t n = t->output ? 1 : t->output_count;
+        for (size_t k = 0; k < n; k++) {
+            const char *path = t->output ? t->output : t->outputs[k].path;
+            sfz_insert(&products, path + skip, i);
+        }
+    }
+    if (front.native)
+        for (size_t i = 0; i < front.native->count; i++)
+            if (front.native->targets[i].name)
+                sfz_insert(&aliases, front.native->targets[i].name, i);
+    for (size_t i = 0; r->targets[i]; i++) {
+        const char *s = r->targets[i];
+        size_t j = sfz_lookup(&sources, s), alias = sfz_lookup(&aliases, s);
+        if (!front.native && !strcmp(s, p.name))
+            targets[i] = p.output;
+        else if (alias != SIZE_MAX)
+            targets[i] = sfz_cli_path(a, front, front.native->targets[alias].output);
+        else if (sfz_lookup(&products, s) != SIZE_MAX)
+            targets[i] = sfz_cli_path(a, front, s);
+        else if (j == SIZE_MAX - 1) {
+            ok = sfz_error(
+                r, SF_DIAG_DECLARATION, SIZE_MAX, s,
+                "source belongs to multiple targets, select an object from 'build targets'");
+            break;
+        } else
+            targets[i] = j == SIZE_MAX ? s : built->cfg.tasks[j].output;
+    }
+    free(sources.v);
+    free(products.v);
+    free(aliases.v);
+    r->targets = targets;
+    return ok;
+}
+static SF_Report sfz_cli_build(SF_Project p, sfz_Front front, SF_Request r, sfz_Display *d,
+                               bool database) {
     sfz_Project built = {0};
     SF_Report report = {.result = SF_ERROR};
-    if (sfz_project_init(&built, p, &r)) {
+    if (sfz_cli_load(&built, p, front, &r)) {
         d->cfg = &built.cfg;
-        if (r.targets) {
-            const char **targets = sfz_vector(&built.storage, sfz_len(r.targets));
-            sfz_Map aliases = {0};
-            sfz_map_hint(&aliases, built.sources.n);
-            for (size_t j = 0; j < built.sources.n; j++)
-                sfz_insert(&aliases, built.sources.v[j], j);
-            for (size_t i = 0; r.targets[i]; i++) {
-                const char *s = r.targets[i];
-                size_t j = sfz_lookup(&aliases, s);
-                targets[i] = j != SIZE_MAX        ? built.cfg.tasks[j].output
-                             : !strcmp(s, p.name) ? p.output
-                                                  : s;
-            }
-            free(aliases.v);
-            r.targets = targets;
-        }
-        if (!database || sfz_update_db(&built, &r))
+        d->custom = built.custom;
+        d->links = built.links;
+        if (sfz_cli_targets(&built, p, front, &r) && (!database || sfz_update_db(&built, &r)))
             report = sf_build(&built.cfg, r);
         d->cfg = NULL;
+        d->links = NULL;
     }
     sfz_project_free(&built);
     return report;
@@ -8538,7 +9208,7 @@ static void sfz_help(void) {
     puts("SF Build " SF_BUILD_VERSION "\n"
          "build [build|distributed|plan|rebuild|verify|watch] [options] [targets...]\n"
          "  Targets may be names, products or source paths. Use -- for literal names.\n"
-         "build run [options] [-- arguments...]\n"
+         "build run [executable] [options] [-- arguments...]\n"
          "build init | doctor | test [--list] [-k] [names...] | help <command>\n"
          "build clean|graph|targets|compdb [options]\n"
          "build impact|consumers [options] -- path\n"
@@ -8601,7 +9271,10 @@ static int sfz_cli_workers(SF_Arena *a, SF_Distributed *pool, int argc, char **a
     }
     return 0;
 }
-static int sfz_cli_main(int argc, char **argv, SF_Project p, SF_Arena *a) {
+static int sfz_cli_main(int argc, char **argv, SF_Project p, const SF_Native *native,
+                        const SF_Builder *builder, SF_Arena *a) {
+    bool driver = false;
+    bool multi = native || builder;
     static const char *const commands[] = {
         "build",       "plan",      "rebuild",    "verify", "clean",   "graph",
         "impact",      "consumers", "run",        "watch",  "targets", "compdb",
@@ -8749,18 +9422,16 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, SF_Arena *a) {
                 if (cmd != SF_COUNT_OF(commands))
                     continue;
                 const char *alias = p.name ? p.name : p.output ? p.output : "app";
-                if (strcmp(s, alias) && (!p.output || strcmp(s, p.output)) && !strpbrk(s, "./"))
+                if (!sfz_known_name(native, builder, s) && strcmp(s, alias) &&
+                    (!p.output || strcmp(s, p.output)) && !strpbrk(s, "./"))
                     for (size_t k = 0; k < SF_COUNT_OF(commands); k++)
                         if (sfz_near(s, commands[k]))
                             return sfz_suggest(&d, "command", s, commands[k]);
                 cmd = SF_BUILD;
             }
-            if (cmd > SF_VERIFY && cmd != WATCH_CMD && cmd != DIST_CMD && cmd != PROVENANCE_CMD &&
-                cmd != WHY_CMD && cmd != TEST_CMD)
-                return sfz_usage(&d,
-                                 cmd == RUN_CMD ? "put program arguments after --"
-                                                : "unexpected argument for this command",
-                                 s);
+            if (cmd > SF_VERIFY && cmd != RUN_CMD && cmd != WATCH_CMD && cmd != DIST_CMD &&
+                cmd != PROVENANCE_CMD && cmd != WHY_CMD && cmd != TEST_CMD)
+                return sfz_usage(&d, "unexpected argument for this command", s);
             operands[count++] = s;
         }
     }
@@ -8840,7 +9511,7 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, SF_Arena *a) {
             operands[count++] = argv[j];
     }
     operands[count] = NULL;
-    if (count && cmd != TEST_CMD)
+    if (count && cmd != TEST_CMD && cmd != RUN_CMD)
         r.targets = operands;
     if (cmd == PROVENANCE_CMD || cmd == WHY_CMD) {
         r.mode = SF_PLAN;
@@ -8862,10 +9533,24 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, SF_Arena *a) {
     }
     if (cmd == INIT_CMD)
         return sfz_init_cli(&r);
+    if (multi)
+        p.recipe = builder ? builder->recipe : native->recipe;
     if (cmd != DOCTOR_CMD && cmd != RECOVER_CMD) {
         int refreshed = sfz_refresh(&p.recipe, argc, argv, &r, &d);
         if (refreshed >= 0)
             return refreshed;
+    }
+    SF_Native frozen;
+    if (builder) {
+        if (!sfz_builder_native(builder, &frozen, a, &r,
+                                driver ? p.toolchain.driver : builder->toolchain.driver))
+            return 1;
+        native = &frozen;
+    }
+    sfz_Front front = {.native = native};
+    if (native) {
+        p.tests = native->tests;
+        p.test_count = native->test_count;
     }
     if (cmd == TEST_CMD) {
         int error = sfz_select_tests(&p, a, &d, operands, list);
@@ -8878,48 +9563,54 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, SF_Arena *a) {
             return error;
         r.distributed = &pool;
     }
-    if (!p.output) {
-        p.output = sfz_default_output();
-        if (!p.name)
-            p.name = "app";
-    }
-    if (!p.name)
-        p.name = p.output;
-    if (!p.state)
-        p.state = sf_arena_join(a, ".sf-v3", p.output);
-    bool cl = p.toolchain.driver != SF_DRIVER_GNU;
-    if (strcmp(profile, "default")) {
-        if (!strcmp(profile, "debug"))
-            p.flags = sfz_flags(a, p.flags, cl ? SF_ARGS("/Od", "/Z7") : SF_ARGS("-O0", "-g"));
-        else if (!strcmp(profile, "release"))
-            p.flags =
-                sfz_flags(a, p.flags, cl ? SF_ARGS("/O2", "/DNDEBUG") : SF_ARGS("-O2", "-DNDEBUG"));
-        else if (!strcmp(profile, "size"))
-            p.flags =
-                sfz_flags(a, p.flags, cl ? SF_ARGS("/O1", "/DNDEBUG") : SF_ARGS("-Os", "-DNDEBUG"));
-        else if (!cl && !strcmp(profile, "sanitize")) {
-            p.flags = sfz_flags(
-                a, p.flags,
-                SF_ARGS("-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"));
-            p.link_flags = sfz_flags(a, p.link_flags, SF_ARGS("-fsanitize=address,undefined"));
-        } else {
-            if (cl && !strcmp(profile, "sanitize"))
-                return sfz_usage(&d, "--profile=sanitize requires --driver=gnu", NULL);
-            return sfz_usage(&d, "--profile expected default, debug, release, size or sanitize",
-                             profile);
+    if (native) {
+        int error = sfz_native_options(&front, &p, a, &d, &r, driver, profile);
+        if (error)
+            return error;
+    } else {
+        if (!p.output) {
+            p.output = sfz_default_output();
+            if (!p.name)
+                p.name = "app";
         }
-        char *suffix = sfz_arena_string(a, ".", profile);
-        p.output = sfz_variant(a, p.output, suffix);
-        p.state = sfz_arena_string(a, p.state, suffix);
+        if (!p.name)
+            p.name = p.output;
+        if (!p.state)
+            p.state = sf_arena_join(a, ".sf-v3", p.output);
+        if (sfz_profile_flags(a, &d, profile, p.toolchain.driver, &p.flags, &p.link_flags))
+            return 2;
+        if (strcmp(profile, "default")) {
+            char *suffix = sfz_arena_string(a, ".", profile);
+            p.output = sfz_variant(a, p.output, suffix);
+            p.state = sfz_arena_string(a, p.state, suffix);
+        }
     }
+    if (cmd == RUN_CMD) {
+        if (count > 1)
+            return sfz_usage(&d, "run takes one target, put program arguments after --", NULL);
+        const char *program = sfz_program(a, front, p, operands[0]);
+        if (!program)
+            return sfz_usage(
+                &d,
+                "select one executable with 'build run <target>', put program arguments after --",
+                operands[0]);
+        p.output = program;
+        if (native) {
+            operands[0] = program;
+            operands[1] = NULL;
+            r.targets = operands;
+        }
+    }
+    if (cmd == TEST_CMD && sfz_test_programs(a, front, &p, &r, &d))
+        return 2;
     int status = 1;
     if (cmd == DOCTOR_CMD)
-        status = sfz_doctor(p, &r);
+        status = sfz_doctor(p, front, &r);
     else if (certificate) {
         bool quiet = d.quiet;
         if (!d.explain)
             d.quiet = true;
-        status = sfz_certificate_cli(p, r, cmd == CERTIFY_CMD, argv[first], d.json, quiet);
+        status = sfz_certificate_cli(p, front, r, cmd == CERTIFY_CMD, argv[first], d.json, quiet);
     } else if (cmd == RECOVER_CMD) {
         d.query = true;
         sfz_Confirmation ack = {&r, first, argv};
@@ -8936,19 +9627,30 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, SF_Arena *a) {
         status = result == SF_PENDING ? 3 : result == SF_ERROR ? 1 : 0;
     } else if (cmd == DB_CMD || cmd == TARGETS_CMD) {
         sfz_Project built = {0};
-        status = !sfz_project_init(&built, p, &r) ||
+        status = !sfz_cli_load(&built, p, front, &r) ||
                  !sfz_write_db(&built, stdout, cmd == TARGETS_CMD) || fflush(stdout);
+        if (!status && cmd == TARGETS_CMD && d.verbose && !d.json && !d.quiet) {
+            if (!native)
+                fprintf(stderr, "[sf3] %s -> %s\n", p.name, p.output);
+            for (size_t i = 0; built.links && i < built.cfg.count; i++)
+                if (built.links[i] && built.links[i]->name)
+                    fprintf(stderr, "[sf3] %s -> %s\n", built.links[i]->name,
+                            built.cfg.tasks[i].output);
+        }
         sfz_project_free(&built);
     } else {
         if (cmd == WATCH_CMD && !d.json && !d.quiet)
-            fprintf(stderr, "[sf3] Watching %s every %zu ms%s\n", p.sources ? p.sources : "src",
+            fprintf(stderr, "[sf3] Watching %s every %zu ms%s\n",
+                    multi       ? "project"
+                    : p.sources ? p.sources
+                                : "src",
                     interval, r.fast ? " [fast]" : "");
         bool was_failed = false;
         for (size_t round = 1;; round++) {
             d.position = 0;
             d.waiting = 0;
             double start = sfz_clock_ms();
-            SF_Report report = sfz_cli_build(p, r, &d, database);
+            SF_Report report = sfz_cli_build(p, front, r, &d, database);
             double elapsed = sfz_clock_ms() - start;
             status = report.result == SF_ERROR || (cmd == PROVENANCE_CMD && fflush(stdout) != 0);
             bool idle = cmd == WATCH_CMD && !status && !was_failed && report.result == SF_REUSED;
@@ -9035,8 +9737,25 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, SF_Arena *a) {
 
 int sf_project_main(int argc, char **argv, SF_Project p) {
     SF_Arena arena = {0};
-    int status = sfz_cli_main(argc, argv, p, &arena);
+    int status = sfz_cli_main(argc, argv, p, NULL, NULL, &arena);
     sf_arena_free(&arena);
+    return status;
+}
+int sf_native_main(int argc, char **argv, const SF_Native *native) {
+    if (!native)
+        return 2;
+    SF_Arena arena = {0};
+    int status = sfz_cli_main(argc, argv, (SF_Project){0}, native, NULL, &arena);
+    sf_arena_free(&arena);
+    return status;
+}
+int sf_builder_main(int argc, char **argv, SF_Builder *builder) {
+    if (!builder)
+        return 2;
+    SF_Arena arena = {0};
+    int status = sfz_cli_main(argc, argv, (SF_Project){0}, NULL, builder, &arena);
+    sf_arena_free(&arena);
+    sf_builder_free(builder);
     return status;
 }
 

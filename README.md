@@ -77,6 +77,32 @@ int main(int argc, char **argv) {
 
 Compile a receita com `cc -std=c11 -O2 build.c -o build`. Declare `SF_BUILD_IMPLEMENTATION` em uma única unidade de tradução antes de incluir outros headers. A CLI é opcional. Em um programa hospedeiro, use `sf_project` ou `sf_build` e leia o `SF_Report` retornado. Todos os ponteiros das declarações são emprestados. `SF_ARGS` produz um literal composto com duração limitada ao bloco C que o contém.
 
+## Projetos com vários alvos
+
+Use `SF_Builder` para declarar alvos aos poucos e guardar referências estáveis. O exemplo abaixo espera fontes em `lib/` e `src/`, com headers em `include/`. Para um projeto pronto para compilar, veja [examples/library](examples/library/build.c).
+
+```c
+#define SF_BUILD_IMPLEMENTATION
+#define SF_BUILD_CLI
+#include "sf_build_v3.h"
+
+int main(int argc, char **argv) {
+    SF_Builder b = {0};
+    SF_Target *math = sf_library(&b, "math");
+    sf_sources_add(math, "lib");
+    sf_include(math, "include");
+
+    SF_Target *app = sf_executable(&b, "demo");
+    sf_sources_add(app, "src");
+    sf_include(app, "include");
+    sf_link(app, math);
+    sf_test(&b, "smoke", app);
+    return sf_builder_main(argc, argv, &b);
+}
+```
+
+`./build math` produz a biblioteca. `./build run demo` constrói o programa com suas dependências e o executa. `./build test smoke` seleciona o teste. A [receita com gerador](examples/native/build.c) usa `sf_native_main` para obter a mesma CLI com alvos e tarefas explícitos. Veja [como escolher a API](docs/receitas.md#uma-cli-para-três-apis).
+
 ## Comandos
 
 O executável da receita aceita alvos diretamente. Por exemplo, `./build app`, `./build src/main.c --jobs 2` e `./build why app`. Use `--` para nomes que coincidam com comandos ou opções. Em `run`, os argumentos do aplicativo continuam depois de `--`.
@@ -84,7 +110,7 @@ O executável da receita aceita alvos diretamente. Por exemplo, `./build app`, `
 | Comando | Efeito |
 |---|---|
 | `build`, `build produto` | Constrói tudo ou o fechamento dos produtores do alvo |
-| `build src/main.c` | Compila apenas o objeto dessa fonte. Para o executável, use o caminho ou o alias definido em `SF_Project.name` |
+| `build src/main.c` | Compila apenas o objeto dessa fonte. Quando a mesma fonte gera vários objetos, use o caminho do objeto desejado |
 | `help why`, `why --help` | Mostram a sintaxe e o uso do comando |
 | `doctor` | Confere fontes, caminhos das ferramentas, grafo, histórico e pendências remotas sem compilar |
 | `test --list` | Lista os nomes dos testes sem compilar o aplicativo |
@@ -100,9 +126,9 @@ O executável da receita aceita alvos diretamente. Por exemplo, `./build app`, `
 | `rebuild` | Força execução sem apagar antes os últimos produtos aceitos |
 | `verify` | Força duas execuções com o mesmo lock e compara ações e produtos. Só a segunda pode publicar o histórico |
 | `clean` | Valida todo o inventário antes de remover produtos e histórico. Preserva cache, lock e diretórios auxiliares |
-| `run -- args...` | Compila e encaminha argumentos e código de retorno |
+| `run [alvo] -- args...` | Compila e executa o alvo. Informe o nome se houver vários executáveis |
 | `watch --interval-ms=500 --rounds=3` | Executa três rodadas. Rodadas ociosas ficam silenciosas por padrão. Omita `--rounds` para observar continuamente |
-| `targets`, `compdb` | Emitem os caminhos ou a base de comandos de compilação |
+| `targets`, `compdb` | Emitem os caminhos ou a base de comandos de compilação. `targets -v` também mostra os nomes em stderr |
 | `build --compdb` | Mantém `compile_commands.json` para o clangd e outras ferramentas. Também funciona com `rebuild`, `run`, `watch` e `test` |
 | `graph`, `impact -- caminho`, `consumers -- caminho` | Emitem JSON Lines. Uma descoberta ainda sem evidência válida gera impacto possível |
 

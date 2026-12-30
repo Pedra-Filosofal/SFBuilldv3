@@ -66,20 +66,36 @@ static bool sfz_doctor_tool(const SF_Request *r, const char *label, const char *
     free(path);
     return true;
 }
-static int sfz_doctor(SF_Project p, const SF_Request *r) {
+static int sfz_doctor(SF_Project p, sfz_Front front, const SF_Request *r) {
     sfz_Project built = {0};
     printf("SFBuild      %s\nCPU slots    %zu\nState        %s\n", SF_BUILD_VERSION, sf_cpu_count(),
            p.state);
-    bool ok = sfz_project_init(&built, p, r);
+    bool ok = sfz_cli_load(&built, p, front, r);
     if (ok) {
         const SF_Config *cfg = &built.cfg;
-        printf("Sources      %zu\nOutput       %s\n", built.sources.n, p.output);
-        const char *cc = cfg->tasks[0].argv[0], *ld = cfg->tasks[cfg->count - 1].argv[0];
-        ok = sfz_doctor_tool(r, "Compiler", cc);
-        if (!strcmp(cc, ld))
-            puts("Linker       uses compiler");
-        else if (!sfz_doctor_tool(r, "Linker", ld))
-            ok = false;
+        size_t sources = 0;
+        sfz_Map tools = {0};
+        for (size_t i = 0; i < cfg->count; i++) {
+            const SF_Task *t = cfg->tasks + i;
+            bool compile = i >= built.custom && t->policy.discovery != SF_DEP_NONE;
+            sources += compile;
+            bool archive = built.links && built.links[i] && built.links[i]->kind == SF_ARCHIVE;
+            const char *label = i < built.custom ? "Task tool"
+                                : compile        ? "Compiler"
+                                : archive        ? "Archiver"
+                                                 : "Linker";
+            if (sfz_insert(&tools, t->argv[0], i)) {
+                if (!sfz_doctor_tool(r, label, t->argv[0]))
+                    ok = false;
+            } else if (!front.native && !compile)
+                puts("Linker       uses compiler");
+            if (i >= built.custom && !compile) {
+                const char *name = built.links ? built.links[i]->name : NULL;
+                printf("Output       %s%s%s\n", name ? name : "", name ? " -> " : "", t->output);
+            }
+        }
+        printf("Sources      %zu\n", sources);
+        free(tools.v);
         sfz_Graph g = {0};
         if (!sfz_declare(cfg, r, &g))
             ok = false;
@@ -101,15 +117,9 @@ static int sfz_doctor(SF_Project p, const SF_Request *r) {
 static int sfz_test_cli(const SF_Project *p, const SF_Request *r, sfz_Display *d) {
     int status = 0;
     size_t passed = 0, failed = 0;
-    char *app = sf_path_join(".", p->output);
     for (size_t i = 0; i < p->test_count; i++) {
         const SF_Test *t = p->tests + i;
-        size_t n = sfz_len(t->argv);
-        char **args = sf_priv_zero(n + 1, sizeof *args);
-        for (size_t j = 0; j < n; j++)
-            args[j] = !strcmp(t->argv[j], "{app}") ? app : (char *)t->argv[j];
-        int code = sfz_child(args, r);
-        free(args);
+        int code = sfz_child((char **)t->argv, r);
         if (d->json) {
             fputs("{\"schema\":3,\"event\":\"test\",\"name\":", stderr);
             sfz_json_string(stderr, t->name);
@@ -128,7 +138,6 @@ static int sfz_test_cli(const SF_Project *p, const SF_Request *r, sfz_Display *d
     if (!d->json && !d->quiet)
         fprintf(stderr, "[sf3] %zu passed, %zu failed, %zu skipped\n", passed, failed,
                 p->test_count - passed - failed);
-    free(app);
     return status;
 }
 
@@ -143,11 +152,12 @@ static const char *const sfz_topics[] = {
     "\nList products, inputs and discovered edges as JSON Lines.",
     "-- path\nShow products affected by a change to path.",
     "-- path\nList consumers of a given input.",
-    "[--fast] [--compdb] [-- arguments...]\nBuild and run the program, forwarding arguments and "
+    "[executable] [--fast] [--compdb] [-- arguments...]\nBuild and run the program, forwarding "
+    "arguments and "
     "exit status.",
     "[--fast] [--interval-ms=N] [--rounds=N] [targets...]\nPoll for changes. Default interval "
     "is 500 ms. Idle rounds are silent.",
-    "\nPrint all product paths as JSON strings. Pass one after -- to select it.",
+    "\nPrint all product paths as JSON strings. Use -v to see target names on stderr.",
     "\nPrint a compilation database to stdout. Use build --compdb to maintain "
     "compile_commands.json.",
     "--worker=HOST,SLOTS --executor-id=ID\nUse a trusted pool in a shared workspace. Repeat "
@@ -236,8 +246,7 @@ static int sfz_unknown_option(sfz_Display *d, const char *arg) {
 static int sfz_select_tests(SF_Project *p, SF_Arena *arena, sfz_Display *d,
                             const char *const *names, bool list) {
     if (!p->tests || !p->test_count)
-        return sfz_usage(d, "test requires SF_Project.tests, declare SF_Test entries with SF_TESTS",
-                         NULL);
+        return sfz_usage(d, "test requires declared tests, use SF_TESTS or sf_test", NULL);
     sfz_Map index = {0};
     int status = 0;
     for (size_t i = 0; i < p->test_count; i++) {
@@ -287,4 +296,42 @@ static int sfz_select_tests(SF_Project *p, SF_Arena *arena, sfz_Display *d,
 done:
     free(index.v);
     return status;
+}
+static int sfz_certificate_cli(SF_Project p, sfz_Front front, SF_Request r, bool issue,
+                               const char *path, bool json, bool quiet) {
+    sfz_Project built = {0};
+    SF_Certificate *cert = NULL;
+    SF_Result result = SF_ERROR;
+    r.mode = SF_PLAN;
+    if (!sfz_cli_load(&built, p, front, &r))
+        goto done;
+    if (issue) {
+        if (!sfz_certificate_path(&built.cfg, path)) {
+            sfz_error(&r, SF_DIAG_CERTIFICATE, SIZE_MAX, path,
+                      "certificate conflicts with workspace");
+            goto done;
+        }
+        result = sf_certify(&built.cfg, r, &cert);
+        if (result == SF_REUSED && !sf_certificate_save(cert, path)) {
+            sfz_error(&r, SF_DIAG_CERTIFICATE, SIZE_MAX, path, "cannot publish certificate");
+            result = SF_ERROR;
+        }
+    } else if (sf_certificate_load(path, &cert))
+        result = sf_check_certificate(&built.cfg, r, cert);
+    else
+        sfz_error(&r, SF_DIAG_CERTIFICATE, SIZE_MAX, path, "invalid or missing certificate");
+done:
+    sf_certificate_free(cert);
+    sfz_project_free(&built);
+    const char *status = result == SF_PENDING ? "pending"
+                         : result == SF_ERROR ? "error"
+                         : issue              ? "issued"
+                                              : "valid";
+    if (json) {
+        fputs("{\"schema\":3,\"event\":\"certificate\",\"path\":", stderr);
+        sfz_json_string(stderr, path);
+        fprintf(stderr, ",\"status\":\"%s\",\"result\":%d}\n", status, result);
+    } else if (!quiet)
+        fprintf(stderr, "[sf3] certificate %s (%s)\n", path, status);
+    return result == SF_REUSED ? 0 : result == SF_PENDING ? 3 : 1;
 }

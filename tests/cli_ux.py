@@ -77,6 +77,7 @@ def check(work, cc):
     assert "src/main.c" in run("why", "-v").stderr
     assert run("why", "app").stderr == run("why", "--", "app").stderr
     assert run("app").stderr.endswith("2 reused, 0 executed, 0 failed\n")
+    assert "Hello, SFBuild!" in run("run", "app").stdout
     assert run("build", "app").stderr.endswith("2 reused, 0 executed, 0 failed\n")
     run("--compdb", "--profile=debug", "--", "app")
     assert data != json.loads(db.read_text())
@@ -112,6 +113,39 @@ def check(work, cc):
     header.write_bytes(header.read_bytes() + b"\n")
     assert "RECIPE build.c" in run("build").stderr
     print("CLI: starter, doctor, targets, tests, IDE database and driver refresh OK")
+
+    compile_driver(ROOT / "tests/builder_cli.c")
+    for directory in ("lib/base", "include", "demo"):
+        (work / directory).mkdir(parents=True)
+    (work / "lib/base/base.c").write_text("int base(void) {return 21;}\n")
+    (work / "include/base.h").write_text("int base(void);\n")
+    (work / "lib/branch.c").write_text('#include "base.h"\nint FUNCTION(void) {return base();}\n')
+    (work / "demo/main.c").write_text(
+        "int first(void); int second(void);\nint main(void){return first()+second()!=42;}\n")
+    (work / "other.c").write_text(
+        '#include <string.h>\nint main(int n, char **v){return n!=2 || strcmp(v[1],"one argument");}\n')
+    assert run("test", "--list").stdout.splitlines() == ["sum", "args"]
+    assert "demo -> bin/demo" in run("targets", "-v").stderr
+    assert "Archiver" in run("doctor").stdout
+    run("run", code=2)
+    run("run", "base", code=2)
+    assert "multiple targets" in run("lib/branch.c", code=1).stderr
+    assert "PASS args" in run("test", "args").stderr
+    assert not (work / "bin" / ("demo" + suffix)).exists()
+    run("run", "other", "--", "one argument")
+    run("run", "demo", "--jobs=3")
+    assert "8 reused, 0 executed" in run("demo").stderr
+    assert "2 passed" in run("test").stderr
+    assert len(json.loads(run("compdb").stdout)) == 5
+    assert "PASS sum" in run("test", "sum", "--profile=release").stderr
+    assert "8 reused, 0 executed" in run("demo", "--profile=release").stderr
+    run("clean", "--profile=release")
+    assert (work / "bin" / ("demo" + suffix)).exists()
+    (work / "demo/main.c").unlink()
+    (work / "demo").rmdir()
+    run("clean")
+    assert not (work / "bin" / ("demo" + suffix)).exists()
+    print("Builder CLI: multiple executables, transitive archives, tests and profiles OK")
 
 
 if __name__ == "__main__":

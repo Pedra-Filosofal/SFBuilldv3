@@ -23,6 +23,7 @@ __pycache__/
 /examples/dag/out/
 /examples/native/.sf-native/
 /examples/native/.sf-native.obj/
+/examples/native/.sf-native.*/
 /examples/native/bin/
 /examples/native/gen/
 /examples/native/obj/

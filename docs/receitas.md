@@ -2,6 +2,32 @@
 
 Execute os exemplos a partir da raiz do repositório. Veja também os [comandos da CLI](../README.md#comandos) e a [configuração de cache](cache.md).
 
+## Uma CLI para três APIs
+
+Defina `SF_BUILD_CLI` na unidade de implementação. Escolha a entrada conforme a forma de declarar o projeto.
+
+| Caso | Entrada da CLI | API sem CLI |
+|---|---|---|
+| Um programa a partir de uma árvore de fontes | `sf_project_main(argc, argv, app)` | `sf_project(app, pedido)` |
+| Vários alvos declarados passo a passo | `sf_builder_main(argc, argv, &b)` | `sf_builder_build(&b, pedido)` |
+| Arrays de unidades, alvos, geradores e tarefas | `sf_native_main(argc, argv, &projeto)` | `sf_native_build(&projeto, pedido)` |
+
+As três entradas usam os mesmos comandos, perfis, diagnósticos, cache e opções de execução. A receita, os testes e o estado podem ser declarados no tipo usado como entrada. No adaptador nativo, dê um `.name` a cada alvo que quiser selecionar por nome. O caminho de saída continua válido. `targets -v` mostra o mapeamento. Use `--` para selecionar um alvo cujo nome seja também um comando, por exemplo `./build -- test`.
+
+Com um único executável, `./build run` e o argumento `{app}` em um teste são suficientes. Com vários, use `./build run editor -- arquivo.txt` e `{app:editor}`. A CLI monta o fechamento das dependências dos programas selecionados. Um teste externo sem referência a um programa solicita o projeto inteiro. `compdb` inclui as unidades C nativas e `targets` lista inclusive as saídas secundárias de geradores.
+
+### Declarações incrementais
+
+Inicie `SF_Builder b = {0}` e mantenha o builder no mesmo endereço. Os ponteiros `SF_Target *` permanecem válidos enquanto o builder existir. Os helpers copiam os nomes, argumentos, caminhos e flags. Campos fornecidos diretamente, como `b.tasks`, `b.roots` e `b.toolchain`, são emprestados.
+
+- `sf_library`, `sf_shared_library` e `sf_executable` recebem nomes únicos, sem diretórios. As saídas ficam em `bin/`. Use `sf_target_output` para mudar um caminho. Bibliotecas compartilhadas seguem os limites do driver nativo.
+- `sf_sources_add(t, "src")` descobre arquivos C recursivamente em cada rodada, inclusive em `watch`. Em `SF_NativeTarget`, use `.source_dirs = SF_ARGS("src")`. As pastas entram nas raízes observadas. Para arquivos avulsos, use `sf_source` e declare as árvores mutáveis em `b.roots`. Use `sf_unit` para fornecer flags, objeto ou entradas geradas por unidade. Evite incluir a mesma fonte duas vezes no alvo.
+- `sf_include`, `sf_flags` e `sf_link_flags` configuram cada alvo. `sf_link(app, lib)` cria uma dependência entre alvos do mesmo builder. Bibliotecas estáticas propagam os requisitos de link ao consumidor final. Se duas bibliotecas dependem da mesma terceira, ela entra uma vez, depois das consumidoras. Ciclos são recusados.
+- `sf_test(&b, "smoke", app)` executa o programa sem argumentos. Use `sf_test_args(&b, "version", app, SF_ARGS("--version"))` para fornecer argumentos.
+- `sf_builder_main` consome o builder e o libera ao retornar, inclusive em erro. Na API sem CLI, `sf_builder_build` preserva as declarações. É possível acrescentar alvos ou fontes e chamar de novo. Finalize com `sf_builder_free(&b)`. O histórico incremental pertence ao diretório de estado.
+
+O estado padrão do builder é `.sf-v3/native`. Para `SF_Native`, defina `.state`. Fora do perfil padrão, os dois adaptadores usam `<estado>.<perfil>` para o histórico e `<estado>.<perfil>.out/` para os produtos. Isso inclui objetos explícitos e arquivos gerados. A CLI ajusta entradas declaradas e argumentos inteiros que correspondam a esses produtos. Caminhos embutidos em flags ou em scripts precisam ser tratados pela receita. O adaptador `SF_Project` mantém seu esquema de sufixos.
+
 ## Receita do projeto
 
 O comando `init` gera um exemplo com `SF_Project.recipe` e um teste de fumaça. Em uma receita própria, inclua o header com `SF_BUILD_IMPLEMENTATION` e `SF_BUILD_CLI` e adapte este trecho.
@@ -172,12 +198,14 @@ A [receita de biblioteca](../examples/library/build.c) usa GCC ou Clang e `ar`. 
 cd examples/library
 cc -std=c11 -I../../dist build.c -o build
 ./build sum
-./build
-./bin/demo
+./build run demo
+./build test smoke
+./build why demo
+./build targets -v
 ./build clean
 ```
 
-Ao omitir `SF_Unit.object`, o adaptador nativo gera `<estado>.obj/<saída do alvo>/<fonte>.o`. MSVC e clang-cl usam `.obj`. A fonte `src/sum.c` do exemplo vira `.sf-v3/library.obj/bin/libsum.a/src/sum.c.o`. O caminho completo distingue fontes com o mesmo nome em pastas diferentes e a mesma fonte em dois alvos. Para compilar a mesma fonte duas vezes dentro de um único alvo, indique objetos distintos. Caminhos explícitos continuam válidos.
+A mesma biblioteca também pode ser declarada com arrays em `SF_Native`. Ao omitir `SF_Unit.object`, o adaptador nativo gera `<estado>.obj/<saída do alvo>/<fonte>.o`. MSVC e clang-cl usam `.obj`. A fonte `src/sum.c` do exemplo vira `.sf-v3/library.obj/bin/libsum.a/src/sum.c.o`. O caminho completo distingue fontes com o mesmo nome em pastas diferentes e a mesma fonte em dois alvos. Para compilar a mesma fonte duas vezes dentro de um único alvo, indique objetos distintos. Caminhos explícitos continuam válidos.
 
 ```c
 SF_Unit lib[] = {{.source = "src/sum.c"}};
@@ -199,8 +227,10 @@ O exemplo `examples/native/build.c` usa o próprio executável da receita como g
 cd examples/native
 cc -std=c11 -O2 -I../../dist build.c -o build
 ./build
-./bin/app
-./build
+./build run app
+./build why answer
+./build test smoke --profile=debug
+./build clean --profile=debug
 ./build verify
 ./build clean
 ```
@@ -218,7 +248,7 @@ O aplicativo imprime `42`. O primeiro build executa cinco tarefas. O seguinte re
 - `SF_Unit` associa `source` e `object`. As opções `flags` da unidade vêm depois das opções do alvo. Declare headers gerados em `inputs` para o grafo conhecê-los antes da primeira compilação.
 - `SF_Native.tasks` e `task_count` incluem tarefas personalizadas no mesmo grafo. Em `roots` declare as árvores de fontes mutáveis. `includes` também acrescenta `-I` ou `/I` conforme o driver. Mantenha produtos gerados fora dessas árvores. O exemplo usa um header ao lado do C gerado.
 - `cc`, `linker`, `archiver`, `toolchain.identity` e `execution` são definidos por alvo. Em modo GNU, use um driver compatível com GCC como `linker`. Para MSVC e clang-cl, configure o linker no estilo de `link.exe` e selecione `SF_DRIVER_MSVC` ou `SF_DRIVER_CLANG_CL` em `toolchain.driver`. `libraries` contém caminhos de arquivos na ordem de ligação. Os argumentos e caminhos para localizar bibliotecas compartilhadas em tempo de execução ficam a cargo da receita.
-- `sf_native_visit` expõe as declarações traduzidas para inspeção durante o callback. Os ponteiros temporários expiram no retorno. Use `.mode = SF_CLEAN` em `sf_native_build` para limpar o inventário inteiro. A CLI `sf_project_main` continua dedicada ao projeto C por diretório.
+- `sf_native_visit` expõe as declarações traduzidas para inspeção durante o callback. Os ponteiros temporários expiram no retorno. Use `.mode = SF_CLEAN` em `sf_native_build` para limpar o inventário inteiro. Use `sf_native_main` para disponibilizar a CLI diretamente a partir dessa declaração.
 
 ## Compatibilidade dos adaptadores
 

@@ -1,4 +1,5 @@
 #define SF_BUILD_IMPLEMENTATION
+#define SF_BUILD_CLI
 #include "sf_build_v3.h"
 #include <stdio.h>
 #include <string.h>
@@ -24,11 +25,6 @@ static int generate(const char *source, const char *header) {
     wrote = fprintf(h, "#define ANSWER %u\n", n);
     return fclose(h) || wrote < 0;
 }
-static void diagnostics(void *unused, const SF_Event *event) {
-    (void)unused;
-    if (event->kind == SF_EV_ERROR || event->kind == SF_EV_WARNING)
-        fprintf(stderr, "%s  %s\n", event->path ? event->path : "build", event->message);
-}
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "generate"))
         return generate(argv[2], argv[3]);
@@ -42,25 +38,18 @@ int main(int argc, char **argv) {
     SF_Unit answer[] = {{.source = "gen/answer.c", .inputs = SF_ARGS("gen/answer.h")}};
     enum { APP, ANSWER };
     SF_NativeTarget targets[] = {
-        [APP] = {.kind = SF_EXECUTABLE,
+        [APP] = {.name = "app",
+                 .kind = SF_EXECUTABLE,
                  .output = "bin/app",
                  SF_UNITS(main_units),
                  .links = SF_LINKS(&targets[ANSWER])},
-        [ANSWER] = {.kind = SF_ARCHIVE, .output = "bin/libanswer.a", SF_UNITS(answer)}};
+        [ANSWER] = {
+            .name = "answer", .kind = SF_ARCHIVE, .output = "bin/libanswer.a", SF_UNITS(answer)}};
+    SF_Test tests[] = {{"smoke", SF_ARGS("{app}")}};
     SF_Native native = {.state = ".sf-native",
                         .roots = SF_ARGS("src"),
                         SF_TARGETS(targets),
-                        SF_CUSTOM_TASKS(generators)};
-    SF_Request request = {.jobs = 4, .cache = true, .observer = {diagnostics, NULL}};
-    if (argc == 2 && !strcmp(argv[1], "clean"))
-        request.mode = SF_CLEAN;
-    else if (argc == 2 && !strcmp(argv[1], "verify"))
-        request.mode = SF_VERIFY;
-    else if (argc != 1) {
-        fputs("Uso  ./build [clean|verify]\n", stderr);
-        return 2;
-    }
-    SF_Report r = sf_native_build(&native, request);
-    printf("Execuções %zu | Reusos %zu | Reparos %zu\n", r.started, r.reused, r.restored);
-    return r.result == SF_ERROR;
+                        SF_CUSTOM_TASKS(generators),
+                        SF_TESTS(tests)};
+    return sf_native_main(argc, argv, &native);
 }

@@ -338,6 +338,18 @@ bool sf_certificate_save(const SF_Certificate *, const char *path);
 bool sf_certificate_load(const char *path, SF_Certificate **out);
 void sf_certificate_free(SF_Certificate *);
 
+/* Optional CLI features. A recipe source opts into rebuilding the local
+   driver. Recipe flags are independent of application flags. */
+typedef struct {
+    const char *source, *compiler;
+    const char *const *flags, *const *inputs;
+    SF_Driver driver;
+} SF_Recipe;
+typedef struct {
+    const char *name;
+    const char *const *argv; /* {app} or {app:name} expands to an executable */
+} SF_Test;
+#define SF_TESTS(a) .tests = (a), .test_count = SF_COUNT_OF(a)
 /* Native targets. Declare mutable source namespaces in roots,
    include search paths in includes, and generated headers in unit.inputs.
    NULL-terminated libraries are ordered file paths, including other targets. */
@@ -360,6 +372,8 @@ typedef struct SF_NativeTarget {
     /* Direct library references in link order, before external libraries.
        Each pointer must address an element of this project's targets array. */
     const struct SF_NativeTarget *const *links;
+    const char *name;               /* optional CLI alias */
+    const char *const *source_dirs; /* recursively discover .c files on each build */
 } SF_NativeTarget;
 #define SF_LINKS(...) ((const SF_NativeTarget *const[]){__VA_ARGS__, NULL})
 typedef struct {
@@ -369,6 +383,9 @@ typedef struct {
     const char *const *roots, *const *includes, *const *environment;
     const SF_Task *tasks; /* optional custom tasks in the same graph */
     size_t task_count;
+    SF_Recipe recipe;
+    const SF_Test *tests;
+    size_t test_count;
 } SF_Native;
 SF_Report sf_native_build(const SF_Native *project, SF_Request request);
 /* Inspect translated declarations before execution. All pointers into the
@@ -376,18 +393,41 @@ SF_Report sf_native_build(const SF_Native *project, SF_Request request);
 typedef SF_Result (*SF_ConfigVisitor)(const SF_Config *config, void *user);
 SF_Result sf_native_visit(const SF_Native *project, SF_ConfigVisitor visitor, void *user);
 
-/* Optional CLI features. A recipe source opts into rebuilding the local
-   driver. Recipe flags are independent of application flags. */
+/* Incremental declaration API. Zero-initialize and keep the builder at a stable
+   address. Helpers copy their strings. The fields supplied directly by the caller
+   (including tasks and toolchain) are borrowed until the last build. */
+typedef struct SF_Target SF_Target;
 typedef struct {
-    const char *source, *compiler;
-    const char *const *flags, *const *inputs;
-    SF_Driver driver;
-} SF_Recipe;
-typedef struct {
-    const char *name;
-    const char *const *argv; /* {app} expands to the built executable */
-} SF_Test;
-#define SF_TESTS(a) .tests = (a), .test_count = SF_COUNT_OF(a)
+    const char *state; /* default .sf-v3/native */
+    SF_Toolchain toolchain;
+    SF_Recipe recipe;
+    const char *const *roots, *const *environment;
+    const SF_Task *tasks;
+    size_t task_count;
+    SF_Arena storage;
+    SF_Target *first, *last;
+    size_t count, test_count;
+    struct sfz_TestNode *tests, *last_test;
+    const char *error;
+} SF_Builder;
+SF_Target *sf_executable(SF_Builder *builder, const char *name);
+SF_Target *sf_library(SF_Builder *builder, const char *name);
+SF_Target *sf_shared_library(SF_Builder *builder, const char *name);
+void sf_target_output(SF_Target *target, const char *path);
+void sf_sources_add(SF_Target *target, const char *directory);
+void sf_source(SF_Target *target, const char *file);
+void sf_unit(SF_Target *target, SF_Unit unit);
+void sf_include(SF_Target *target, const char *directory);
+void sf_target_flags(SF_Target *target, const char *const *flags);
+void sf_target_link_flags(SF_Target *target, const char *const *flags);
+#define sf_flags(target, ...) sf_target_flags((target), SF_ARGS(__VA_ARGS__))
+#define sf_link_flags(target, ...) sf_target_link_flags((target), SF_ARGS(__VA_ARGS__))
+void sf_link(SF_Target *consumer, SF_Target *library);
+void sf_test(SF_Builder *builder, const char *name, SF_Target *app);
+void sf_test_args(SF_Builder *builder, const char *name, SF_Target *app, const char *const *args);
+SF_Report sf_builder_build(SF_Builder *builder, SF_Request request);
+void sf_builder_free(SF_Builder *builder);
+
 /* C project adapter. GNU, MSVC and clang-cl drivers. All libraries affecting the link
    belong in libraries, all extra include roots in includes. */
 typedef struct {
@@ -404,4 +444,7 @@ typedef struct {
 SF_Report sf_project(SF_Project project, SF_Request request);
 #ifdef SF_BUILD_CLI
 int sf_project_main(int argc, char **argv, SF_Project project);
+int sf_native_main(int argc, char **argv, const SF_Native *project);
+/* Consumes and releases the builder on return, including usage errors. */
+int sf_builder_main(int argc, char **argv, SF_Builder *builder);
 #endif

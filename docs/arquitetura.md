@@ -16,8 +16,9 @@ Os módulos em [src/](../src/) formam o [header distribuído](../dist/sf_build_v
 | `certificate.inc` | Leitura, gravação e vínculo do certificado ao escopo da sessão |
 | `diagnostics.inc`, `report.inc` | Comparação de componentes da ação, encadeamento de causas, proveniência e saída JSON da CLI |
 | `session.inc` | Lock, consulta, execução, aceitação, verificação e commit |
+| `builder.inc` | Declarações na arena, referências estáveis e ordenação das bibliotecas para formar um `SF_Native` |
 | `native.inc`, `project.inc`, `depfile.inc`, `msvc.inc` | Tradução de alvos e do projeto C e leitura de dependências |
-| `cli.inc`, `terminal.inc`, `cli_tools.inc`, `recipe.inc` | CLI opcional, apresentação, comandos auxiliares e atualização do executável da receita |
+| `cli.inc`, `cli_model.inc`, `terminal.inc`, `cli_tools.inc`, `recipe.inc` | CLI opcional, apresentação, comandos auxiliares e atualização do executável da receita |
 
 `SF_Context` referencia configuração, grafo e histórico somente para leitura. `SF_ObsEpoch` guarda a observação inicial E0. A execução guarda os produtos e descobertas novas em uma camada separada. O consumidor calcula sua ação com a projeção escolhida para cada entrada já disponível. Uma nova época E1 relê entradas, ferramentas e produtos, e recalcula as ações. Aceitação exige evidências completas, contexto estável e confirmações de término. Um erro anterior ao commit inicia uma tentativa de restauração em ordem topológica inversa.
 

@@ -110,7 +110,7 @@ def cli_feedback(base):
         (["--interval-ms=50"], "watch"),
         (["--bad=private"], "unknown option"),
         (["buid"], "unknown command"),
-        (["run", "app"], "after --"),
+        (["run", "not-the-app"], "after --"),
         (["--list"], "requires test"),
         (["--jbos=private"], "Try '--jobs'"),
         (["--cache-read-only"], "--shared-cache"),
@@ -304,9 +304,11 @@ def starter_examples(base):
         else:
             run(["./build", "sum"], d, env=env)
             assert (d / "bin/libsum.a").exists() and not (d / "bin/demo").exists()
-            assert "2 reused, 2 executed" in run(["./build"], d, env=env).stdout
+            assert "2 reused, 2 executed" in run(["./build"], d, env=env).stderr
             assert run(["./bin/demo"], d).stdout.strip() == "42"
-            assert "4 reused, 0 executed" in run(["./build"], d, env=env).stdout
+            assert "4 reused, 0 executed" in run(["./build"], d, env=env).stderr
+            assert run(["./build", "run", "demo"], d, env=env).stdout.strip() == "42"
+            assert "PASS smoke" in run(["./build", "test", "smoke"], d, env=env).stderr
         run(["./build", "clean"], d, env=env)
         assert not any(d.rglob("*.o")) and not (d / "bin/demo").exists()
     print("Starter recipes: named tests, static archive, selective build and clean OK")
@@ -319,9 +321,34 @@ def native_example(base):
     env = {**os.environ, "CC": "gcc"}
     for number, starts in [(42, 5), (42, 0), (37, 4)]:
         (d / "src/number.txt").write_text(f"{number}\n")
-        out = run(["./build"], d, env=env).stdout
-        assert out.startswith(f"Execuções {starts} |"), out
+        out = run(["./build"], d, env=env).stderr
+        assert f"{starts} executed, 0 failed" in out, out
         assert run(["./bin/app"], d).stdout.strip() == str(number)
+    def cli(*args):
+        return run(["./build", *args], d, env=env)
+
+    assert "3 reusable" in cli("why", "answer").stderr
+    assert "3 reused" in cli("answer", "--fast").stderr
+    assert cli("run", "app").stdout.strip() == "37"
+    assert "PASS smoke" in cli("test").stderr
+    assert "gen/answer.h" in list(map(json.loads, cli("targets").stdout.splitlines()))
+    assert len(json.loads(cli("compdb").stdout)) == 2
+    assert len(list(map(json.loads, cli("provenance", "app").stdout.splitlines()))) == 6
+    assert "gen/answer.c" in cli("graph").stdout
+    assert "gen/answer.c" in cli("impact", "--", "src/number.txt").stdout
+    assert "gen/answer.c" in cli("consumers", "--", "src/number.txt").stdout
+    assert "Sources" in cli("doctor").stdout
+    assert len(cli("watch", "--rounds=2", "--interval-ms=1").stderr.splitlines()) == 1
+    profile = "--profile=debug"
+    assert cli("run", profile, "app", "--compdb").stdout.strip() == "37"
+    database = json.loads((d / "compile_commands.json").read_text())
+    assert database == json.loads(cli("compdb", profile).stdout)
+    assert all(row["output"].startswith(".sf-native.debug.out/") for row in database)
+    cli("certify", profile, "--", "cert")
+    cli("check-certificate", profile, "--", "cert")
+    cli("clean", profile)
+    assert not (d / ".sf-native.debug.out/gen/answer.h").exists()
+    assert (d / "gen/answer.h").is_file() and (d / "bin/app").is_file()
     run(["./build", "verify"], d, env=env)
     run(["./build", "clean"], d, env=env)
     assert not (d / "bin/app").exists() and not (d / "gen/answer.h").exists()

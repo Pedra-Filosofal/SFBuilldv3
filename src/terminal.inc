@@ -1,8 +1,9 @@
 /* Optional presentation layer. No command-line state escapes this call. */
 typedef struct {
     bool json, explain, quiet, query, why, verbose, doctor;
-    size_t position, waiting;
+    size_t position, waiting, custom;
     const SF_Config *cfg;
+    const SF_NativeTarget **links;
 } sfz_Display;
 static double sfz_clock_ms(void) {
 #ifdef _WIN32
@@ -69,7 +70,9 @@ static const char *sfz_label(const sfz_Display *d, size_t i, const char *fallbac
     if (!d->cfg || i >= d->cfg->count)
         return fallback;
     const SF_Task *t = d->cfg->tasks + i;
-    return t->policy.discovery != SF_DEP_NONE ? t->inputs[0] : t->output;
+    return i >= d->custom && t->policy.discovery != SF_DEP_NONE ? t->inputs[0]
+           : t->output                                          ? t->output
+                                                                : t->outputs[0].path;
 }
 static const char *sfz_why_text(const SF_Explanation *x) {
     switch (x->reason) {
@@ -194,7 +197,11 @@ static void sfz_display(void *user, const SF_Event *e) {
                e->task < d->cfg->count) {
         const SF_Task *t = d->cfg->tasks + e->task;
         fprintf(stderr, "[sf3] [%zu/%zu] %-4s %s\n", d->position, e->total,
-                t->policy.discovery == SF_DEP_NONE ? "LINK" : "CC", sfz_label(d, e->task, e->path));
+                e->task < d->custom                                                      ? "TASK"
+                : d->links && d->links[e->task] && d->links[e->task]->kind == SF_ARCHIVE ? "AR"
+                : t->policy.discovery == SF_DEP_NONE                                     ? "LINK"
+                                                                                         : "CC",
+                sfz_label(d, e->task, e->path));
     } else if (warning ||
                (!d->quiet && (d->explain || e->kind == SF_EV_START || e->kind == SF_EV_PLAN ||
                               e->kind == SF_EV_RESTORE || e->kind == SF_EV_REMOVE))) {

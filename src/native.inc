@@ -4,6 +4,8 @@ typedef struct {
     SF_Config cfg;
     char *cc;
     bool *unbounded;
+    size_t custom;
+    const SF_NativeTarget **links; /* CLI metadata for link and archive tasks */
 } sfz_Project;
 static void sfz_project_free(sfz_Project *p) {
     sf_paths_free(&p->sources);
@@ -111,6 +113,13 @@ static bool sfz_native_roots(sfz_Project *p, const SF_Native *pr, const SF_Reque
     size_t unit = 0;
     for (size_t i = 0; ok && i < pr->count; i++) {
         const SF_NativeTarget *t = pr->targets + i;
+        for (size_t j = 0; t->source_dirs && t->source_dirs[j]; j++)
+            if (!sfz_add_root(&roots, t->source_dirs[j], r)) {
+                ok = false;
+                break;
+            }
+        if (!ok)
+            break;
         roots.unbounded = common;
         bool cl = t->toolchain.driver != SF_DRIVER_GNU;
         ok = sfz_flag_roots(&roots, t->toolchain.compile_flags, cl, r) &&
@@ -279,8 +288,8 @@ static bool sfz_validate_target(const SF_Native *pr, size_t i, size_t remaining,
                 "targets[%zu].links[%zu] requires a different library and a non-archive consumer",
                 i, j);
     }
-    if (r->mode != SF_CLEAN && !t->unit_count && !sfz_len(t->libraries) &&
-        !(t->links && t->links[0]))
+    if (r->mode != SF_CLEAN && !t->unit_count && !(t->source_dirs && t->source_dirs[0]) &&
+        !sfz_len(t->libraries) && !(t->links && t->links[0]))
         return sfz_declaration(r, SIZE_MAX, path, "targets[%zu] expected at least one %s, got none",
                                i, t->kind == SF_ARCHIVE ? "unit" : "unit or library");
     for (size_t j = 0; j < t->unit_count; j++) {
@@ -298,7 +307,7 @@ static bool sfz_validate_target(const SF_Native *pr, size_t i, size_t remaining,
     }
     return true;
 }
-static bool sfz_native_init(sfz_Project *p, const SF_Native *pr, const SF_Request *r) {
+static bool sfz_native_check(const SF_Native *pr, const SF_Request *r, size_t *count) {
     if (!pr)
         return sfz_declaration(r, SIZE_MAX, NULL, "expected an SF_Native project, got NULL");
     if (!sfz_path(pr->state))
@@ -324,6 +333,84 @@ static bool sfz_native_init(sfz_Project *p, const SF_Native *pr, const SF_Reques
             return false;
         n += t->unit_count + 1;
     }
+    sfz_Map names = {0};
+    for (size_t i = 0; i < pr->count; i++) {
+        const char *name = pr->targets[i].name;
+        if (name && (!sfz_nonempty(name) || !sfz_insert(&names, name, i))) {
+            free(names.v);
+            return sfz_declaration(r, SIZE_MAX, name, "target names must be nonempty and unique");
+        }
+    }
+    for (size_t i = 0; i < pr->count; i++) {
+        size_t j = sfz_lookup(&names, pr->targets[i].output);
+        if (j != SIZE_MAX && j != i) {
+            free(names.v);
+            return sfz_declaration(r, SIZE_MAX, pr->targets[i].output,
+                                   "target name conflicts with another output");
+        }
+    }
+    free(names.v);
+    *count = n;
+    return true;
+}
+/* Discover into the round arena. The declaration remains immutable across watch,
+   repeated API calls, and clean after a source directory has disappeared. */
+static bool sfz_native_scan(SF_Arena *a, SF_Native *pr, size_t *count, const SF_Request *r) {
+    SF_NativeTarget *copy = NULL;
+    for (size_t i = 0; i < pr->count; i++) {
+        const SF_NativeTarget *t = pr->targets + i;
+        if (!t->source_dirs || !t->source_dirs[0])
+            continue;
+        SF_Cmd sources = {.arena = a};
+        for (size_t j = 0; t->source_dirs[j]; j++) {
+            const char *dir = t->source_dirs[j];
+            if (!sfz_path(dir))
+                return sfz_declaration(r, SIZE_MAX, dir, "expected a canonical source directory");
+            if (r->mode == SF_CLEAN)
+                continue;
+            SF_Paths files = {0};
+            if (!sf_sources(dir, ".c", true, &files))
+                return sfz_declaration(r, SIZE_MAX, dir, "cannot read source directory for %s",
+                                       t->output);
+            if (files.n > SFZ_MAX - *count) {
+                sf_paths_free(&files);
+                return sfz_declaration(r, SIZE_MAX, dir, "too many source files");
+            }
+            *count += files.n;
+            for (size_t k = 0; k < files.n; k++)
+                sf_cmd_append(&sources, sf_arena_strdup(a, files.v[k]));
+            sf_paths_free(&files);
+        }
+        if (r->mode == SF_CLEAN)
+            continue;
+        if (!sources.count && !t->unit_count && !sfz_len(t->libraries) &&
+            !(t->links && t->links[0]))
+            return sfz_declaration(r, SIZE_MAX, t->output, "sources expected at least one .c file");
+        if (!copy) {
+            copy = SF_ARRAY(a, SF_NativeTarget, pr->count);
+            memcpy(copy, pr->targets, pr->count * sizeof *copy);
+        }
+        SF_Unit *units = SF_ARRAY(a, SF_Unit, t->unit_count + sources.count);
+        if (t->unit_count)
+            memcpy(units, t->units, t->unit_count * sizeof *units);
+        for (size_t j = 0; j < sources.count; j++)
+            units[t->unit_count + j].source = sources.argv[j];
+        copy[i].unit_count += sources.count;
+        copy[i].units = units;
+    }
+    if (copy)
+        pr->targets = copy;
+    return true;
+}
+static bool sfz_native_init(sfz_Project *p, const SF_Native *pr, const SF_Request *r) {
+    size_t n;
+    if (!sfz_native_check(pr, r, &n))
+        return false;
+    SF_Native scanned = *pr;
+    if (!sfz_native_scan(&p->storage, &scanned, &n, r))
+        return false;
+    pr = &scanned;
+    p->custom = pr->task_count;
     p->cfg = (SF_Config){.state = pr->state, .environment = pr->environment};
     p->unbounded = sfz_alloc(&p->storage, (n + 1) * sizeof(bool), _Alignof(bool));
     if (!sfz_native_roots(p, pr, r))
@@ -382,8 +469,22 @@ static bool sfz_native_init(sfz_Project *p, const SF_Native *pr, const SF_Reques
 SF_Report sf_native_build(const SF_Native *project, SF_Request r) {
     sfz_Project p = {0};
     SF_Report report = {.result = SF_ERROR};
-    if (sfz_native_init(&p, project, &r))
+    if (sfz_native_init(&p, project, &r)) {
+        if (r.targets) {
+            sfz_Map names = {0};
+            for (size_t i = 0; i < project->count; i++)
+                if (project->targets[i].name)
+                    sfz_insert(&names, project->targets[i].name, i);
+            const char **paths = sfz_vector(&p.storage, sfz_len(r.targets));
+            for (size_t i = 0; r.targets[i]; i++) {
+                size_t j = sfz_lookup(&names, r.targets[i]);
+                paths[i] = j == SIZE_MAX ? r.targets[i] : project->targets[j].output;
+            }
+            free(names.v);
+            r.targets = paths;
+        }
         report = sf_build(&p.cfg, r);
+    }
     sfz_project_free(&p);
     return report;
 }
