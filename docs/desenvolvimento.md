@@ -54,6 +54,30 @@ CC=clang ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error
 
 Acrescente `--scale` ao comando de cobertura para testar 1.500 tarefas com 1.024 dependências cada.
 
+### Fuzzing estrutural
+
+Use Python 3.9+ e Clang com os runtimes de libFuzzer, ASan e UBSan. No Linux, a execução também habilita a detecção de vazamentos. No Windows x64, use LLVM-MinGW com o diretório `bin` no `PATH`. O driver MinGW exige ligar o runtime do libFuzzer explicitamente, o que o script faz ao compilar.
+
+```sh
+python tests/fuzz/run.py --runs 0
+python tests/fuzz/run.py --runs 5000 --seed 31
+python tests/fuzz/run.py --target msvc --runs 50000 --seed 73 --keep-corpus
+python tests/fuzz/run.py --target msvc --replay .tmp-fuzz/msvc/crash-EXEMPLO
+```
+
+Cada formato roda em um processo separado. `--runs 0` verifica somente os casos de aceitação e rejeição em [seeds.py](../tests/fuzz/seeds.py). Um valor positivo acrescenta o orçamento do libFuzzer **por formato**, incluindo a leitura do corpus. Use `--target` para selecionar um leitor.
+
+| Alvo | O que a suíte verifica |
+|---|---|
+| `gnu` | Regra de dependências, escapes, continuações e tamanho dos nomes |
+| `msvc` | JSON de dependências, versão, fonte, UTF-8, escapes Unicode e campos duplicados |
+| `history`, `certificate` | Dicionário, referências, versões, campos provisórios e detalhes opcionais. Após uma leitura válida, a suíte grava e relê os registros e confere as evidências |
+| `hint`, `manifest`, `tree` | Listas de dependências, manifesto de ação e inventário de árvore do cache compartilhado |
+
+O [teste em C](../tests/fuzz/parsers.c) chama os leitores do header em um diretório temporário. Nenhum comando ou caminho extraído das amostras é executado ou aberto. Nos formatos binários, cada amostra contém o corpo do registro. O teste calcula o checksum antes da leitura e verifica separadamente a rejeição de checksums alterados. O limite por entrada é 128 KiB.
+
+O libFuzzer salva entradas que provocam falhas em `.tmp-fuzz/<alvo>/`. Use `--replay` com o arquivo original, no mesmo sistema e com a mesma toolchain. Para continuar uma campanha, use `--keep-corpus` em cada execução. `--output` substitui a pasta base. Uma falha nos casos fixos identifica o alvo, o grupo e o índice em `seeds.py`. A semente sozinha não garante a mesma sequência entre versões do compilador.
+
 ## GitHub Actions
 
 O [workflow](../.github/workflows/sfbuild-v3.yml) executa os sete jobs a cada push na `main`. Um novo push cancela a execução anterior em andamento. Os resultados e logs ficam no Actions.
@@ -65,7 +89,7 @@ Em **Actions → SFBuild V3 → Run workflow**, selecione `all`, `linux`, `windo
 | Ambiente | Testes |
 |---|---|
 | Ubuntu 24.04 x64 com GCC | Núcleo, suíte completa, 20 rodadas do oráculo incremental e cobertura por módulo com gcov |
-| Ubuntu 24.04 x64 com Clang | Núcleo e suíte com ASan, detecção de vazamentos, UBSan e 12 rodadas do oráculo |
+| Ubuntu 24.04 x64 com Clang | Núcleo e suíte com ASan, detecção de vazamentos, UBSan, 12 rodadas do oráculo e 5.000 execuções do libFuzzer por leitor |
 | Ubuntu 24.04 ARM64 com GCC | Núcleo, suíte nativa e 12 rodadas do oráculo |
 | Ubuntu 24.04 x64 com Lean e CBMC | [Contratos e equivalência Lean/C](../tests/formal/README.md), builds em diretórios independentes, verificação simbólica do núcleo, distribuição e campos binários, além do teste C independente. O resumo mostra os limites e os casos por família |
 | macOS 15 ARM64 com Apple Clang | Núcleo, API, pool com transporte simulado, recuperação e certificados |

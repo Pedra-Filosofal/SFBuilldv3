@@ -2854,6 +2854,22 @@ static bool sfz_ancestor(const sfz_Map *m, const char *key) {
         free(p);
     return found;
 }
+/* A NULL end denotes a NUL-terminated string. */
+static unsigned sfz_utf8_width(const unsigned char *p, const unsigned char *end) {
+    unsigned c = *p, n = c >= 0xc2 && c <= 0xdf   ? 2
+                         : c >= 0xe0 && c <= 0xef ? 3
+                         : c >= 0xf0 && c <= 0xf4 ? 4
+                                                  : 0;
+    if (!n || (end && (size_t)(end - p) < n))
+        return 0;
+    for (unsigned i = 1; i < n; i++)
+        if ((p[i] & 0xc0) != 0x80)
+            return 0;
+    if ((c == 0xe0 && p[1] < 0xa0) || (c == 0xed && p[1] >= 0xa0) || (c == 0xf0 && p[1] < 0x90) ||
+        (c == 0xf4 && p[1] >= 0x90))
+        return 0;
+    return n;
+}
 
 /* ---------------- wire ---------------- */
 typedef struct {
@@ -5045,6 +5061,16 @@ static char *sfz_dep_string(sfz_DepJson *j) {
         }
         if (c < 32)
             break;
+        if (c >= 128) {
+            unsigned width = sfz_utf8_width(j->p - 1, j->end);
+            if (!width || width > 65536 - n)
+                break;
+            str = sf_priv_reserve(str, &cap, n + width + 1, 1, 64);
+            memcpy(str + n, j->p - 1, width);
+            n += width;
+            j->p += width - 1;
+            continue;
+        }
         bool escaped_unicode = false;
         if (c == '\\') {
             if (j->p == j->end)
@@ -8018,21 +8044,6 @@ SF_Report sf_builder_build(SF_Builder *b, SF_Request r) {
 #ifdef SF_BUILD_CLI
 /* ---------------- json ---------------- */
 /* Preserve valid UTF-8, escape controls and isolated invalid bytes. */
-static unsigned sfz_utf8_width(const unsigned char *p) {
-    unsigned c = *p, n = c >= 0xc2 && c <= 0xdf   ? 2
-                         : c >= 0xe0 && c <= 0xef ? 3
-                         : c >= 0xf0 && c <= 0xf4 ? 4
-                                                  : 0;
-    if (!n)
-        return 0;
-    for (unsigned i = 1; i < n; i++)
-        if ((p[i] & 0xc0) != 0x80)
-            return 0;
-    if ((c == 0xe0 && p[1] < 0xa0) || (c == 0xed && p[1] >= 0xa0) || (c == 0xf0 && p[1] < 0x90) ||
-        (c == 0xf4 && p[1] >= 0x90))
-        return 0;
-    return n;
-}
 static void sfz_json_string(FILE *f, const char *s) {
     if (!s) {
         fputs("null", f);
@@ -8046,7 +8057,7 @@ static void sfz_json_string(FILE *f, const char *s) {
         } else if (*p < 32 || *p == 127)
             fprintf(f, "\\u%04x", (unsigned)*p);
         else if (*p >= 128) {
-            unsigned n = sfz_utf8_width(p);
+            unsigned n = sfz_utf8_width(p, NULL);
             if (n) {
                 fwrite(p, 1, n, f);
                 p += n - 1;

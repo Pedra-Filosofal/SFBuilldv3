@@ -66,6 +66,12 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: python3 -u tests/run.py --sanitize --rounds 12
+      - name: Fuzzing dos sete leitores com libFuzzer, ASan e UBSan
+        if: matrix.suite == 'sanitize'
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: python3 -u tests/fuzz/run.py --runs 5000 --seed 31
       - name: Suíte nativa e oráculo incremental
         if: matrix.suite == 'native'
         run: python3 -u tests/run.py --rounds 12

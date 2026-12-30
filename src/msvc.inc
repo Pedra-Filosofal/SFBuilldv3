@@ -46,6 +46,16 @@ static char *sfz_dep_string(sfz_DepJson *j) {
         }
         if (c < 32)
             break;
+        if (c >= 128) {
+            unsigned width = sfz_utf8_width(j->p - 1, j->end);
+            if (!width || width > 65536 - n)
+                break;
+            str = sf_priv_reserve(str, &cap, n + width + 1, 1, 64);
+            memcpy(str + n, j->p - 1, width);
+            n += width;
+            j->p += width - 1;
+            continue;
+        }
         bool escaped_unicode = false;
         if (c == '\\') {
             if (j->p == j->end)

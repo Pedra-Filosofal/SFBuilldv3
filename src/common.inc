@@ -169,3 +169,19 @@ static bool sfz_ancestor(const sfz_Map *m, const char *key) {
         free(p);
     return found;
 }
+/* A NULL end denotes a NUL-terminated string. */
+static unsigned sfz_utf8_width(const unsigned char *p, const unsigned char *end) {
+    unsigned c = *p, n = c >= 0xc2 && c <= 0xdf   ? 2
+                         : c >= 0xe0 && c <= 0xef ? 3
+                         : c >= 0xf0 && c <= 0xf4 ? 4
+                                                  : 0;
+    if (!n || (end && (size_t)(end - p) < n))
+        return 0;
+    for (unsigned i = 1; i < n; i++)
+        if ((p[i] & 0xc0) != 0x80)
+            return 0;
+    if ((c == 0xe0 && p[1] < 0xa0) || (c == 0xed && p[1] >= 0xa0) || (c == 0xf0 && p[1] < 0x90) ||
+        (c == 0xf4 && p[1] >= 0x90))
+        return 0;
+    return n;
+}
