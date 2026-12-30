@@ -4655,8 +4655,12 @@ static bool sfz_settle(const SF_Context *ctx, sfz_Undo *undo, bool accepted) {
                 }
             }
             if (!done) {
+                sfz_Message message = {0};
+                sfz_message_append(&message, "manual recovery required for ");
+                sfz_message_append(&message, t->path);
                 sfz_emit(ctx->request, SF_EV_WARNING, i, u->backup ? u->backup : t->path,
-                         "manual recovery required", 0);
+                         message.text, 0);
+                free(message.text);
                 ok = false;
             }
             if (u->inventory) {
@@ -6714,8 +6718,13 @@ static bool sfz_execute(const SF_Context *ctx, const SF_ObsEpoch *e, SF_Executio
         size_t k = 0;
         int code = -1;
         bool collected = sfz_wait_any(x->jobs, x->active, &k, &code);
-        if (!collected) {
+        bool wait_failed = !collected;
+        if (wait_failed) {
             stop = failed = true;
+            /* A second wait is only for cleanup. It cannot undo the error. */
+            size_t task = x->active == 1 ? x->jobs[0].task : SIZE_MAX;
+            const char *path = task == SIZE_MAX ? NULL : g->out[g->first[task]].path;
+            sfz_error(r, SF_DIAG_PROCESS, task, path, "cannot collect child process status");
             k = 0;
             if (x->jobs[0].p.handle)
                 collected = sf_process_wait(&x->jobs[0].p, &code);
@@ -6739,7 +6748,7 @@ static bool sfz_execute(const SF_Context *ctx, const SF_ObsEpoch *e, SF_Executio
             } else if (!stop)
                 sfz_error(r, SF_DIAG_PROCESS, i, path,
                           code ? "command failed" : "invalid task result");
-            if (!stop || code)
+            if (!stop || code || wait_failed)
                 report->failed++;
             failed = true;
             stop = stop || !ack || !r->keep_going;

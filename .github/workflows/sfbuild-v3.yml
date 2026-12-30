@@ -75,6 +75,18 @@ jobs:
       - name: Suíte nativa e oráculo incremental
         if: matrix.suite == 'native'
         run: python3 -u tests/run.py --rounds 12
+      - name: Transições incrementais, concorrência e recuperação
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        shell: bash
+        run: |
+          case "${{ matrix.suite }}" in
+            coverage) args=(--baseline --seed 31 --rounds 48) ;;
+            sanitize) args=(--sanitize --seed 73 --rounds 24) ;;
+            native) args=(--suite diff --seed 131 --rounds 36) ;;
+          esac
+          python3 -u tests/stress/run.py --cc "$CC" "${args[@]}"
 
   formal:
     name: Linux · Lean e CBMC
@@ -106,6 +118,8 @@ jobs:
           persist-credentials: false
       - name: Núcleo, API, distribuição simulada e certificados
         run: python3 tools/check.py native
+      - name: Concorrência e revalidação
+        run: python3 -u tests/stress/run.py --cc clang --suite concurrent
 
   windows:
     name: Windows · ${{ matrix.driver }} x64
@@ -137,3 +151,9 @@ jobs:
           if not defined VSROOT exit /b 1
           call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           python tools\check.py native --cc %COMPILER%
+          if errorlevel 1 exit /b 1
+          if "%COMPILER%"=="cl" (
+            python -u tests\stress\run.py --cc cl --seed 97 --rounds 24
+          ) else (
+            python -u tests\stress\run.py --cc clang-cl --suite concurrent
+          )

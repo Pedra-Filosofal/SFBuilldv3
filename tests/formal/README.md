@@ -64,6 +64,8 @@ O gerador, a codificação, os compiladores, a semântica das ferramentas e a co
 
 ## Obrigações abertas
 
+Os [testes de execução](../../docs/desenvolvimento.md#fuzzing-incremental-concorrência-e-recuperação) já exercitam falhas de espera e restauração, edições concorrentes e publicadores de cache. A [suíte de parsers](../../docs/desenvolvimento.md#fuzzing-estrutural) cobre sete formatos. Esses experimentos complementam as provas e mantêm as hipóteses abaixo explícitas.
+
 - Estender a ponte simbólica a cardinalidades arbitrárias, grafos maiores e escalonamento concorrente. Os casos de planejamento usam épocas sintéticas. A execução de processos reais na família `session` usa um produtor de dois arquivos.
 - Verificar os efeitos de falhas de I/O durante o próprio rollback, quedas de energia, remoção de árvores e disputas entre escritores no cache. A lei de restauração pressupõe sucesso das operações de recuperação.
-- Investigar gramáticas de depfiles e JSON, limites dos leitores binários, aliases de caminhos entre plataformas, entrega de sinais, espera e falhas de transporte. Estes são candidatos para a etapa de fuzzing, sanitizers e injeção de falhas.
+- Ampliar a verificação das gramáticas de depfiles e JSON, limites dos leitores binários, aliases de caminhos entre plataformas, entrega de sinais, espera e falhas de transporte.

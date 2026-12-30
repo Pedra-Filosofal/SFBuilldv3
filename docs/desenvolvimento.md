@@ -78,6 +78,27 @@ O [teste em C](../tests/fuzz/parsers.c) chama os leitores do header em um diret�
 
 O libFuzzer salva entradas que provocam falhas em `.tmp-fuzz/<alvo>/`. Use `--replay` com o arquivo original, no mesmo sistema e com a mesma toolchain. Para continuar uma campanha, use `--keep-corpus` em cada execução. `--output` substitui a pasta base. Uma falha nos casos fixos identifica o alvo, o grupo e o índice em `seeds.py`. A semente sozinha não garante a mesma sequência entre versões do compilador.
 
+### Fuzzing incremental, concorrência e recuperação
+
+O [executor](../tests/stress/run.py) compila o header em um driver de testes e cria um workspace temporário por cenário. Use Python 3.9+ com GCC ou Clang. No Windows, também é possível escolher `--cc cl` ou `--cc clang-cl` em um terminal com o SDK configurado.
+
+```sh
+python tests/stress/run.py
+python tests/stress/run.py --suite diff --seed 73 --rounds 120
+python tests/stress/run.py --suite concurrent
+python tests/stress/run.py --suite faults
+python tests/stress/run.py --baseline --seed 31 --rounds 48
+python tests/stress/run.py --cc clang --sanitize
+```
+
+**Incremental.** A cada rodada, o teste compara os bytes dos produtos com uma compilação limpa e um modelo independente em Python. Cada bloco de doze edições embaralha mudanças de entrada, troca de header descoberto, alteração de argumento e aresta, remoção e dano de produtos, edição com horário restaurado, reversão e ausência de mudanças. O teste confere o subconjunto pedido antes de completar o grafo, alterna cache e paralelismo, intercala `--fast` com o modo normal e exige reuso ao repetir a operação. Para reproduzir, repita a semente e use como `--rounds` o número da rodada que falhou. O padrão é `balanced` (7,3). `--baseline` seleciona (0,0).
+
+**Concorrência.** Os workers sinalizam quando os temporários estão prontos e aguardam a liberação pelo teste. O executor verifica quatro processos no mesmo estado, três publicadores de cache em workspaces independentes e uma edição entre a leitura e a publicação. Nesse último cenário, o modo normal deve recusar o resultado e restaurar a versão anterior. O modo rápido pode publicar provisoriamente e a próxima execução normal deve corrigir o produto.
+
+**Falhas.** O [driver de testes](../tests/stress/faults.h) conta as chamadas de um `verify` com dois passes. Repete o caso com uma falha por vez nas leituras, escritas, fechamento de streams de saída, substituições, criação e espera de processos. Também injeta cancelamento após o término de tarefas e a aceitação de cada passe. Para cada posição verifica o histórico e os produtos anteriores, ausência de temporários, nova execução e reuso. A quantidade de chamadas depende da plataforma e do tamanho das ferramentas.
+
+Há casos separados para falta de memória na primeira alocação, erro de comando após a escrita e falha de cada uma das cinco restaurações de backup. Quando a restauração falha, o teste usa o backup indicado no aviso e verifica os bytes recuperados. Os testes não simulam perda de energia nem garantem atomicidade em encerramentos abruptos. Os pontos de injeção existem somente na compilação do driver de testes. `--sanitize` instrumenta o motor com ASan e UBSan.
+
 ## GitHub Actions
 
 O [workflow](../.github/workflows/sfbuild-v3.yml) executa os sete jobs a cada push na `main`. Um novo push cancela a execução anterior em andamento. Os resultados e logs ficam no Actions.
@@ -95,3 +116,5 @@ Em **Actions → SFBuild V3 → Run workflow**, selecione `all`, `linux`, `windo
 | macOS 15 ARM64 com Apple Clang | Núcleo, API, pool com transporte simulado, recuperação e certificados |
 | Windows Server 2025 x64 com MSVC | Núcleo, Win32, compilação, biblioteca estática, link, reuso e limpeza com `cl`, `lib` e `link` |
 | Windows Server 2025 x64 com clang-cl | Mesmos testes com `clang-cl`, `llvm-lib` e `lld-link` |
+
+O workflow também executa a campanha incremental com 48 rodadas na baseline do GCC x64, 24 no Clang x64 instrumentado, 36 no GCC ARM64 e 24 no MSVC. As falhas são exercitadas nos dois jobs Linux x64 e no MSVC. Os casos de concorrência também rodam no macOS e no clang-cl.

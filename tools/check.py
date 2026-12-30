@@ -14,7 +14,7 @@ import toolchains
 root = Path(__file__).resolve().parents[1]
 
 
-def compile_test(work, source, cc="gcc"):
+def compile_test(work, source, cc="gcc", extra=()):
     directory = work / Path(source).stem
     directory.mkdir()
     exe = directory / "check.exe"
@@ -24,6 +24,7 @@ def compile_test(work, source, cc="gcc"):
     else:
         command = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", root / "dist",
                    root / source, "-o", exe]
+    command[1:1] = extra
     sp.run(command, cwd=directory, check=True)
     return exe
 

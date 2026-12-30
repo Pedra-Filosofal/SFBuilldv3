@@ -68,8 +68,12 @@ static bool sfz_settle(const SF_Context *ctx, sfz_Undo *undo, bool accepted) {
                 }
             }
             if (!done) {
+                sfz_Message message = {0};
+                sfz_message_append(&message, "manual recovery required for ");
+                sfz_message_append(&message, t->path);
                 sfz_emit(ctx->request, SF_EV_WARNING, i, u->backup ? u->backup : t->path,
-                         "manual recovery required", 0);
+                         message.text, 0);
+                free(message.text);
                 ok = false;
             }
             if (u->inventory) {
