@@ -4,7 +4,9 @@ Motor de build incremental em C11 distribuído como [um único header](dist/sf_b
 
 | Para | Consulte |
 |---|---|
-| Testar o primeiro projeto | [Exemplo mínimo](examples/hello/build.c) |
+| Criar um aplicativo com testes nomeados | [Exemplo mínimo](examples/hello/build.c) |
+| Ligar uma biblioteca estática a um executável | [Receita com dois alvos](examples/library/build.c) |
+| Gerar fontes antes de compilar | [Gerador em C](examples/native/build.c) |
 | Definir tarefas, bibliotecas e workers | [Receitas e execução](docs/receitas.md) |
 | Compartilhar resultados entre diretórios | [Cache compartilhado](docs/cache.md) |
 | Entender o motor e o histórico | [Arquitetura](docs/arquitetura.md) |
@@ -21,6 +23,8 @@ cc -std=c11 -O2 -I../../dist build.c -o build
 ./build plan
 ./build run --jobs 4
 ./build
+./build test --list
+./build test greeting
 ./build impact -- src/greeting.h
 ./build verify
 ./build clean
@@ -75,19 +79,22 @@ Compile a receita com `cc -std=c11 -O2 build.c -o build`. Declare `SF_BUILD_IMPL
 
 ## Comandos
 
+O executável da receita aceita alvos diretamente. Por exemplo, `./build app`, `./build src/main.c --jobs 2` e `./build why app`. Use `--` para nomes que coincidam com comandos ou opções. Em `run`, os argumentos do aplicativo continuam depois de `--`.
+
 | Comando | Efeito |
 |---|---|
-| `build`, `build -- produto` | Constrói tudo ou o fechamento dos produtores do alvo |
-| `build -- src/main.c` | Compila apenas o objeto dessa fonte. Para o executável, use o caminho ou o alias definido em `SF_Project.name` |
+| `build`, `build produto` | Constrói tudo ou o fechamento dos produtores do alvo |
+| `build src/main.c` | Compila apenas o objeto dessa fonte. Para o executável, use o caminho ou o alias definido em `SF_Project.name` |
 | `help why`, `why --help` | Mostram a sintaxe e o uso do comando |
 | `doctor` | Confere fontes, caminhos das ferramentas, grafo, histórico e pendências remotas sem compilar |
-| `test [-k]` | Constrói o programa e roda os testes declarados. Com `-k`, continua após uma falha |
+| `test --list` | Lista os nomes dos testes sem compilar o aplicativo |
+| `test [-k] [nomes...]` | Executa os testes selecionados, ou todos se nenhum nome for informado. Com `-k`, continua após uma falha |
 | `build --fast` | Pula a segunda leitura de validação e grava produtos provisórios para desenvolvimento |
 | `distributed --worker=local,2 --executor-id=dev-v1` | Usa um pool. Acrescente `--worker=builder,4` para um alias SSH com quatro slots |
 | `recover` | Lista tickets pendentes em JSON Lines. Veja [recuperação remota](docs/receitas.md#recuperação-remota) antes de liberar o estado |
 | `plan` | Prevê as ações sem executar tarefas do projeto. Um consumidor pendente pode vir a ser reutilizado |
-| `why -- app` | Mostra causas e dependências pendentes. Use `-v` para ver acertos ou `--json` para obter os eventos estruturados em stderr |
-| `provenance -- app` | Escreve em stdout uma linha JSON por produto, com origem, entradas e comparação entre histórico e observação atual |
+| `why app` | Mostra causas e dependências pendentes. Use `-v` para ver acertos ou `--json` para obter os eventos estruturados em stderr |
+| `provenance app` | Escreve em stdout uma linha JSON por produto, com origem, entradas e comparação entre histórico e observação atual |
 | `certify -- app.sf3c` | Emite um certificado do grafo completo quando todas as tarefas podem ser reutilizadas |
 | `check-certificate -- app.sf3c` | Confere o certificado e o workspace, mesmo sem histórico. Retorna 3 se as condições de reuso não forem satisfeitas |
 | `rebuild` | Força execução sem apagar antes os últimos produtos aceitos |

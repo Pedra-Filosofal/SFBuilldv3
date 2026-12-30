@@ -62,6 +62,19 @@ static void test_command(SF_Arena *arena) {
 
 int main(void) {
     SF_Arena arena = {0};
+    char *source = sf_arena_fmt(&arena, "src.v%d/%s.c", 2, "main.part");
+    assert(source && !strcmp(source, "src.v2/main.part.c"));
+    assert(!strcmp(sf_arena_parent(&arena, source), "src.v2"));
+    assert(!strcmp(sf_arena_parent(&arena, "main.c"), "."));
+    assert(!strcmp(sf_arena_stem(&arena, source), "main.part"));
+    assert(!strcmp(sf_path_extension(source), ".c"));
+    assert(!strcmp(sf_path_extension("src.v2/.config"), ""));
+    assert(!strcmp(sf_arena_stem(&arena, ".config"), ".config"));
+    assert(!strcmp(sf_arena_replace_ext(&arena, source, ".obj"), "src.v2/main.part.obj"));
+    assert(!strcmp(sf_arena_replace_ext(&arena, source, ""), "src.v2/main.part"));
+    assert(!strcmp(sf_arena_replace_ext(&arena, "x.y/file", ".o"), "x.y/file.o"));
+    assert(!sf_arena_replace_ext(&arena, "x/y", "../bad"));
+    assert(!sf_arena_replace_ext(&arena, "x/", ".o"));
     test_marks();
     test_command(NULL);
     test_command(&arena);

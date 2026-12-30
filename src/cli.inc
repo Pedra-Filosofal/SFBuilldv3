@@ -152,13 +152,14 @@ static const char *sfz_variant(SF_Arena *a, const char *path, const char *suffix
 }
 static void sfz_help(void) {
     puts("SF Build " SF_BUILD_VERSION "\n"
-         "build [build|distributed|plan|rebuild|verify|watch] [options] [-- products...]\n"
+         "build [build|distributed|plan|rebuild|verify|watch] [options] [targets...]\n"
+         "  Targets may be names, products or source paths. Use -- for literal names.\n"
          "build run [options] [-- arguments...]\n"
-         "build init | doctor | test [-k] | help <command>\n"
+         "build init | doctor | test [--list] [-k] [names...] | help <command>\n"
          "build clean|graph|targets|compdb [options]\n"
          "build impact|consumers [options] -- path\n"
-         "build provenance [--show-argv] [options] [-- products...]\n"
-         "build why [options] [-- products...]\n"
+         "build provenance [--show-argv] [options] [targets...]\n"
+         "build why [options] [targets...]\n"
          "build certify|check-certificate [options] -- FILE.sf3c\n"
          "  Certificate exit 0 valid, 3 stale, 1 error. Trusted producers only.\n"
          "  -jN | -j N | --jobs=N | --jobs N    -k | --keep-going    -q | --quiet\n"
@@ -216,7 +217,7 @@ static int sfz_cli_workers(SF_Arena *a, SF_Distributed *pool, int argc, char **a
     }
     return 0;
 }
-int sf_project_main(int argc, char **argv, SF_Project p) {
+static int sfz_cli_main(int argc, char **argv, SF_Project p, SF_Arena *a) {
     static const char *const commands[] = {
         "build",       "plan",      "rebuild",    "verify", "clean",   "graph",
         "impact",      "consumers", "run",        "watch",  "targets", "compdb",
@@ -240,6 +241,9 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
     };
     size_t cmd = SF_BUILD, interval = 500, rounds = 0;
     int first = argc;
+    const char **operands = sfz_vector(a, (size_t)argc);
+    size_t count = 0;
+    bool list = false;
     SF_Request r = {0};
     SF_Distributed pool = {0};
     bool confirming = false, show_argv = false;
@@ -256,7 +260,7 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
             first = i + 1;
             break;
         }
-        if (!strcmp(s, "help") || !strcmp(s, "--help") || !strcmp(s, "-h")) {
+        if ((!selected && !strcmp(s, "help")) || !strcmp(s, "--help") || !strcmp(s, "-h")) {
             if (selected || (i + 1 < argc && argv[i + 1][0] != '-')) {
                 const char *topic = selected ? commands[cmd] : argv[i + 1];
                 for (size_t k = 0; k < SF_COUNT_OF(commands); k++)
@@ -267,12 +271,14 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
             sfz_help();
             return 0;
         }
-        if (!strcmp(s, "--version") || !strcmp(s, "version")) {
+        if (!strcmp(s, "--version") || (!selected && !strcmp(s, "version"))) {
             puts(SF_BUILD_VERSION);
             return 0;
         }
         if (!strcmp(s, "--json"))
             continue;
+        else if (!strcmp(s, "--list"))
+            list = true;
         else if (!strcmp(s, "--show-argv"))
             show_argv = true;
         else if (!strcmp(s, "--stats"))
@@ -349,23 +355,34 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
             if (!sfz_positive(v, &r.jobs))
                 return sfz_usage(&d, "--jobs (-j) expected an integer in 1..1000000", v);
         } else {
-            if (s[0] == '-') {
-                char option[96];
-                snprintf(option, sizeof option, "%.95s", s);
-                option[strcspn(option, "=")] = 0;
-                return sfz_usage(&d, "unknown option", option);
+            if (s[0] == '-')
+                return sfz_unknown_option(&d, s);
+            if (!selected) {
+                selected = true;
+                for (cmd = 0; cmd < SF_COUNT_OF(commands); cmd++)
+                    if (!strcmp(s, commands[cmd]))
+                        break;
+                if (cmd != SF_COUNT_OF(commands))
+                    continue;
+                const char *alias = p.name ? p.name : p.output ? p.output : "app";
+                if (strcmp(s, alias) && (!p.output || strcmp(s, p.output)) && !strpbrk(s, "./"))
+                    for (size_t k = 0; k < SF_COUNT_OF(commands); k++)
+                        if (sfz_near(s, commands[k]))
+                            return sfz_suggest(&d, "command", s, commands[k]);
+                cmd = SF_BUILD;
             }
-            if (selected)
-                return sfz_usage(
-                    &d, "unexpected argument, put targets or program arguments after --", s);
-            for (cmd = 0; cmd < sizeof commands / sizeof *commands; cmd++)
-                if (!strcmp(s, commands[cmd]))
-                    break;
-            if (cmd == sizeof commands / sizeof *commands)
-                return sfz_unknown(&d, s, commands, SF_COUNT_OF(commands));
-            selected = true;
+            if (cmd > SF_VERIFY && cmd != WATCH_CMD && cmd != DIST_CMD && cmd != PROVENANCE_CMD &&
+                cmd != WHY_CMD && cmd != TEST_CMD)
+                return sfz_usage(&d,
+                                 cmd == RUN_CMD ? "put program arguments after --"
+                                                : "unexpected argument for this command",
+                                 s);
+            operands[count++] = s;
         }
     }
+    if (list && cmd != TEST_CMD)
+        return sfz_usage(&d, "--list requires test", commands[cmd]);
+    d.doctor = cmd == DOCTOR_CMD;
     if (cmd <= SF_CONSUMERS)
         r.mode = (SF_Mode)cmd;
     if (r.fast && (cmd == CERTIFY_CMD || cmd == CHECK_CMD))
@@ -433,10 +450,14 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
         r.query = argv[first];
     } else if (first < argc && cmd != RUN_CMD && !certificate) {
         if (cmd >= SF_CLEAN && cmd != WATCH_CMD && cmd != DIST_CMD && cmd != PROVENANCE_CMD &&
-            cmd != WHY_CMD)
+            cmd != WHY_CMD && cmd != TEST_CMD)
             return sfz_usage(&d, "this command does not accept targets after --", commands[cmd]);
-        r.targets = (const char *const *)(argv + first);
+        for (int j = first; j < argc; j++)
+            operands[count++] = argv[j];
     }
+    operands[count] = NULL;
+    if (count && cmd != TEST_CMD)
+        r.targets = operands;
     if (cmd == PROVENANCE_CMD || cmd == WHY_CMD) {
         r.mode = SF_PLAN;
         if (cmd == PROVENANCE_CMD) {
@@ -463,21 +484,14 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
             return refreshed;
     }
     if (cmd == TEST_CMD) {
-        if (!p.tests || !p.test_count)
-            return sfz_usage(
-                &d, "test requires SF_Project.tests, declare SF_Test entries with SF_TESTS", NULL);
-        for (size_t i = 0; i < p.test_count; i++)
-            if (!sfz_nonempty(p.tests[i].name) || !p.tests[i].argv ||
-                !sfz_nonempty(p.tests[i].argv[0]))
-                return sfz_usage(&d, "each SF_Test needs a name and a nonempty command", NULL);
-    }
-    SF_Arena a = {0};
-    if (pool.n) {
-        int error = sfz_cli_workers(&a, &pool, first, argv, &d);
-        if (error) {
-            sf_arena_free(&a);
+        int error = sfz_select_tests(&p, a, &d, operands, list);
+        if (error || list)
             return error;
-        }
+    }
+    if (pool.n) {
+        int error = sfz_cli_workers(a, &pool, first, argv, &d);
+        if (error)
+            return error;
         r.distributed = &pool;
     }
     if (!p.output) {
@@ -488,32 +502,31 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
     if (!p.name)
         p.name = p.output;
     if (!p.state)
-        p.state = sf_arena_join(&a, ".sf-v3", p.output);
+        p.state = sf_arena_join(a, ".sf-v3", p.output);
     bool cl = p.toolchain.driver != SF_DRIVER_GNU;
     if (strcmp(profile, "default")) {
         if (!strcmp(profile, "debug"))
-            p.flags = sfz_flags(&a, p.flags, cl ? SF_ARGS("/Od", "/Z7") : SF_ARGS("-O0", "-g"));
+            p.flags = sfz_flags(a, p.flags, cl ? SF_ARGS("/Od", "/Z7") : SF_ARGS("-O0", "-g"));
         else if (!strcmp(profile, "release"))
-            p.flags = sfz_flags(&a, p.flags,
-                                cl ? SF_ARGS("/O2", "/DNDEBUG") : SF_ARGS("-O2", "-DNDEBUG"));
+            p.flags =
+                sfz_flags(a, p.flags, cl ? SF_ARGS("/O2", "/DNDEBUG") : SF_ARGS("-O2", "-DNDEBUG"));
         else if (!strcmp(profile, "size"))
-            p.flags = sfz_flags(&a, p.flags,
-                                cl ? SF_ARGS("/O1", "/DNDEBUG") : SF_ARGS("-Os", "-DNDEBUG"));
+            p.flags =
+                sfz_flags(a, p.flags, cl ? SF_ARGS("/O1", "/DNDEBUG") : SF_ARGS("-Os", "-DNDEBUG"));
         else if (!cl && !strcmp(profile, "sanitize")) {
             p.flags = sfz_flags(
-                &a, p.flags,
+                a, p.flags,
                 SF_ARGS("-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"));
-            p.link_flags = sfz_flags(&a, p.link_flags, SF_ARGS("-fsanitize=address,undefined"));
+            p.link_flags = sfz_flags(a, p.link_flags, SF_ARGS("-fsanitize=address,undefined"));
         } else {
-            sf_arena_free(&a);
             if (cl && !strcmp(profile, "sanitize"))
                 return sfz_usage(&d, "--profile=sanitize requires --driver=gnu", NULL);
             return sfz_usage(&d, "--profile expected default, debug, release, size or sanitize",
                              profile);
         }
-        char *suffix = sfz_arena_string(&a, ".", profile);
-        p.output = sfz_variant(&a, p.output, suffix);
-        p.state = sfz_arena_string(&a, p.state, suffix);
+        char *suffix = sfz_arena_string(a, ".", profile);
+        p.output = sfz_variant(a, p.output, suffix);
+        p.state = sfz_arena_string(a, p.state, suffix);
     }
     int status = 1;
     if (cmd == DOCTOR_CMD)
@@ -633,6 +646,12 @@ int sf_project_main(int argc, char **argv, SF_Project p) {
             free(av);
         }
     }
-    sf_arena_free(&a);
+    return status;
+}
+
+int sf_project_main(int argc, char **argv, SF_Project p) {
+    SF_Arena arena = {0};
+    int status = sfz_cli_main(argc, argv, p, &arena);
+    sf_arena_free(&arena);
     return status;
 }

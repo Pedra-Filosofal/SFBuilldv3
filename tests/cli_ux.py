@@ -49,7 +49,12 @@ def check(work, cc):
     report = run("doctor").stdout
     assert "Compiler" in report and "Linker" in report and "History" in report
     error = run("doctor", "--cc=missing-tool-123", "--json", code=1)
-    assert "PATH" in json.loads(error.stderr.splitlines()[0])["hint"]
+    hint = json.loads(error.stderr)["hint"]
+    assert "PATH" in hint and "build doctor" not in hint
+    assert "Try '--jobs'" in run("--jbos=private", code=2).stderr
+    assert run("test", "--list").stdout.splitlines() == ["smoke"]
+    assert "Try 'smoke'" in run("test", "smkoe", code=2).stderr
+    assert "test --list" in run("test", "other", code=2).stderr
     assert not (work / ".sf-v3").exists()
 
     db = work / "compile_commands.json"
@@ -57,7 +62,7 @@ def check(work, cc):
     run("--compdb", code=1)
     assert db.read_text() == "owned by user"
     db.unlink()
-    assert "[1/1] CC" in run("--", "src/main.c").stderr
+    assert "[1/1] CC" in run("src/main.c", "--jobs", "2").stderr
     assert not (work / ("app" + suffix)).exists()
     built = run("test", "--compdb", "--verbose")
     assert "PASS smoke" in built.stderr and "Hello, SFBuild!" in built.stdout
@@ -70,6 +75,9 @@ def check(work, cc):
     assert stamp == db.stat().st_mtime_ns
     assert run("why").stderr.strip() == "[sf3] Up to date | 2 reusable"
     assert "src/main.c" in run("why", "-v").stderr
+    assert run("why", "app").stderr == run("why", "--", "app").stderr
+    assert run("app").stderr.endswith("2 reused, 0 executed, 0 failed\n")
+    assert run("build", "app").stderr.endswith("2 reused, 0 executed, 0 failed\n")
     run("--compdb", "--profile=debug", "--", "app")
     assert data != json.loads(db.read_text())
     db.write_text("edited")
@@ -85,6 +93,19 @@ def check(work, cc):
     out = run("test", "--fast").stderr
     assert "RECIPE build.c" in out and "PASS two" in out and "[fast]" in out
     assert "RECIPE" not in run("test").stderr
+    assert run("test", "--list").stdout.splitlines() == ["one", "two"]
+    case = run("test", "two", "-k", "two").stderr
+    assert "PASS one" not in case and "1 passed, 0 failed, 0 skipped" in case
+    names = run("test", "--json", "--", "two", "one").stderr.splitlines()
+    assert [e["name"] for e in map(json.loads, names) if e["event"] == "test"] == ["one", "two"]
+    header_input = work / "src/answer.h"
+    header_input.write_text("#define ANSWER 0\n")
+    (work / "src/main.c").write_text('#include "answer.h"\nint main(void) {return ANSWER;}\n')
+    run("app")
+    header_input.write_text("#define ANSWER 1\n")
+    why = run("why", "app").stderr
+    assert "Header changed" in why and "src/answer.h" in why and "Waiting for src/main.c" in why, why
+    assert "[discovery]" in run("why", "-v", "app").stderr
     (work / "src/main.c").write_text("int main(void) { return 7; }\n")
     assert "1 skipped" in run("test", code=7).stderr
     assert "2 failed" in run("test", "-k", code=7).stderr

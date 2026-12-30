@@ -38,16 +38,15 @@ int main(int argc, char **argv) {
     SF_Task generators[] = {{SF_OUTPUTS(files), .inputs = SF_ARGS("src/number.txt"),
                              SF_PROJECTIONS(bytes),
                              .argv = SF_ARGS(argv[0], "generate", "{out:0}", "{out:1}")}};
-    SF_Unit main_unit = {.source = "src/main.c", .object = "obj/main.o"};
-    SF_Unit answer = {
-        .source = "gen/answer.c", .object = "obj/answer.o", .inputs = SF_ARGS("gen/answer.h")};
+    SF_Unit main_units[] = {{.source = "src/main.c"}};
+    SF_Unit answer[] = {{.source = "gen/answer.c", .inputs = SF_ARGS("gen/answer.h")}};
+    enum { APP, ANSWER };
     SF_NativeTarget targets[] = {
-        {.kind = SF_EXECUTABLE,
-         .output = "bin/app",
-         .units = &main_unit,
-         .unit_count = 1,
-         .libraries = SF_ARGS("bin/libanswer.a")},
-        {.kind = SF_ARCHIVE, .output = "bin/libanswer.a", .units = &answer, .unit_count = 1}};
+        [APP] = {.kind = SF_EXECUTABLE,
+                 .output = "bin/app",
+                 SF_UNITS(main_units),
+                 .links = SF_LINKS(&targets[ANSWER])},
+        [ANSWER] = {.kind = SF_ARCHIVE, .output = "bin/libanswer.a", SF_UNITS(answer)}};
     SF_Native native = {.state = ".sf-native",
                         .roots = SF_ARGS("src"),
                         SF_TARGETS(targets),

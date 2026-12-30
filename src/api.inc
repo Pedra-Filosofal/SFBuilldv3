@@ -36,6 +36,12 @@ void *sf_arena_alloc(SF_Arena *arena, size_t bytes);
 void *sf_arena_calloc(SF_Arena *arena, size_t count, size_t width);
 char *sf_arena_strdup(SF_Arena *arena, const char *text);
 char *sf_arena_join(SF_Arena *arena, const char *directory, const char *leaf);
+/* printf formatting. Returns NULL on a formatting error. */
+char *sf_arena_fmt(SF_Arena *arena, const char *format, ...);
+char *sf_arena_parent(SF_Arena *arena, const char *path);
+char *sf_arena_stem(SF_Arena *arena, const char *path);
+/* Replace the last extension, e.g. ".obj". An empty string removes it. */
+char *sf_arena_replace_ext(SF_Arena *arena, const char *path, const char *extension);
 /* Copies both the vector and its strings. */
 const char *const *sf_arena_args(SF_Arena *arena, const char *const *args);
 void sf_arena_free(SF_Arena *arena);
@@ -337,11 +343,11 @@ void sf_certificate_free(SF_Certificate *);
    NULL-terminated libraries are ordered file paths, including other targets. */
 typedef enum { SF_EXECUTABLE, SF_ARCHIVE, SF_SHARED_LIBRARY } SF_TargetKind;
 typedef struct {
-    const char *source, *object;
+    const char *source, *object; /* NULL object derives a path from state, target and source */
     const char *const *flags, *const *inputs;
 } SF_Unit;
 typedef enum { SF_AR_AUTO, SF_AR_DETERMINISTIC, SF_AR_PORTABLE } SF_ArchiveMode;
-typedef struct {
+typedef struct SF_NativeTarget {
     SF_TargetKind kind;
     const char *output;
     const SF_Unit *units;
@@ -351,7 +357,11 @@ typedef struct {
     SF_Toolchain toolchain;
     SF_Exec execution;
     SF_ArchiveMode archive_mode; /* SF_ARCHIVE only. D requires a compatible archiver. */
+    /* Direct library references in link order, before external libraries.
+       Each pointer must address an element of this project's targets array. */
+    const struct SF_NativeTarget *const *links;
 } SF_NativeTarget;
+#define SF_LINKS(...) ((const SF_NativeTarget *const[]){__VA_ARGS__, NULL})
 typedef struct {
     const char *state;
     const SF_NativeTarget *targets;

@@ -253,11 +253,14 @@ static char *sf_priv_owned_path(char *p) {
 // clang-format off
 #define SFZ_PUSH(a,x) do { (a)->v = sf_priv_reserve((a)->v, &(a)->cap, (a)->n+1, sizeof *(a)->v, 8); (a)->v[(a)->n++] = (x); } while (0)
 // clang-format on
-static char *sfz_slice(const char *p, size_t n) {
-    char *s = sf_priv_mem(NULL, n + 1);
+static char *sfz_slice_in(SF_Arena *arena, const char *p, size_t n) {
+    char *s = arena ? sfz_alloc(arena, n + 1, 1) : sf_priv_mem(NULL, n + 1);
     memcpy(s, p, n);
     s[n] = 0;
     return s;
+}
+static char *sfz_slice(const char *p, size_t n) {
+    return sfz_slice_in(NULL, p, n);
 }
 static char *sfz_dup(const char *p) {
     return sfz_slice(p, strlen(p));
@@ -1197,7 +1200,31 @@ char *sf_path_join(const char *a, const char *b) {
 char *sf_arena_join(SF_Arena *arena, const char *a, const char *b) {
     return sfz_join_path(arena, a, b);
 }
-char *sf_path_parent(const char *p) {
+const char *sf_path_extension(const char *path) {
+    const char *name = sf_path_name(path);
+    if (!name)
+        return NULL;
+    const char *dot = strrchr(name, '.');
+    return dot && dot != name && strcmp(name, "..") ? dot : name + strlen(name);
+}
+char *sf_arena_stem(SF_Arena *a, const char *path) {
+    const char *name = sf_path_name(path);
+    return name ? sfz_slice_in(a, name, (size_t)(sf_path_extension(name) - name)) : NULL;
+}
+char *sf_arena_replace_ext(SF_Arena *a, const char *path, const char *ext) {
+    const char *name = sf_path_name(path);
+    if (!name || !*name || !strcmp(name, ".") || !strcmp(name, "..") || !ext ||
+        (*ext && *ext != '.') || strpbrk(ext, "/\\"))
+        return NULL;
+    size_t n = (size_t)(sf_path_extension(path) - path), m = strlen(ext);
+    if (m >= SIZE_MAX - n)
+        sf_priv_oom();
+    char *out = sfz_alloc(a, n + m + 1, 1);
+    memcpy(out, path, n);
+    memcpy(out + n, ext, m + 1);
+    return out;
+}
+static char *sfz_parent_path(SF_Arena *arena, const char *p) {
     if (!p || !*p)
         return NULL;
     size_t n = strlen(p);
@@ -1205,12 +1232,12 @@ char *sf_path_parent(const char *p) {
         n--;
 #ifdef _WIN32
     if (n == 2 && p[1] == ':')
-        return sfz_cat(p, "/", false);
+        return sfz_concat(arena, p, "/", false);
 #endif
     while (n && p[n - 1] != '/')
         n--;
     if (!n)
-        return sfz_dup(".");
+        return sfz_slice_in(arena, ".", 1);
     while (n > 1 && p[n - 1] == '/') {
 #ifdef _WIN32
         if (n == 3 && p[1] == ':')
@@ -1218,7 +1245,13 @@ char *sf_path_parent(const char *p) {
 #endif
         n--;
     }
-    return sfz_slice(p, n);
+    return sfz_slice_in(arena, p, n);
+}
+char *sf_path_parent(const char *p) {
+    return sfz_parent_path(NULL, p);
+}
+char *sf_arena_parent(SF_Arena *arena, const char *p) {
+    return sfz_parent_path(arena, p);
 }
 void sf_paths_free(SF_Paths *p) {
     if (p) {

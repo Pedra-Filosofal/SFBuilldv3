@@ -71,7 +71,8 @@ def fast_mode(base):
     assert "[fast] Up to date" in out and "2 reused, 0 executed" in out
     again = stats(d, "plan", "--fast")
     assert again["fast"] and again["reused"] == 2 and not again["pending"]
-    assert "provisional output from --fast" in build(d, "why").stderr
+    assert "Needs validation after --fast" in build(d, "why").stderr
+    assert "provisional output from --fast" in build(d, "why", "-v").stderr
     for options in ([], ["--fast"]):
         rows = [json.loads(line) for line in build(d, "provenance", *options).stdout.splitlines()]
         assert len(rows) == 2 and all(p["provisional"] for p in rows)
@@ -109,7 +110,9 @@ def cli_feedback(base):
         (["--interval-ms=50"], "watch"),
         (["--bad=private"], "unknown option"),
         (["buid"], "unknown command"),
-        (["build", "app"], "after --"),
+        (["run", "app"], "after --"),
+        (["--list"], "requires test"),
+        (["--jbos=private"], "Try '--jobs'"),
         (["--cache-read-only"], "--shared-cache"),
         (["--shared-cache=relative"], "absolute"),
         (["--confirm-stopped=ticket"], "recover"),
@@ -284,6 +287,29 @@ def archive(base):
         assert stats(d, WITH_LIB="1")["started"] == (2 if i == 1 else 1)
         assert result(d) == i
     print("Archive: explicit link dependency OK")
+
+
+def starter_examples(base):
+    for name in ("hello", "library"):
+        example = ROOT / "examples" / name
+        d = base / (name + "-example")
+        shutil.copytree(example / "src", d / "src")
+        if name == "library":
+            shutil.copytree(example / "include", d / "include")
+        run([*cc, *flags, example / "build.c", "-o", d / "build"], d)
+        env = {**os.environ, "CC": "gcc"}
+        if name == "hello":
+            assert run(["./build", "test", "--list"], d, env=env).stdout.splitlines() == ["smoke", "greeting"]
+            assert "PASS greeting" in run(["./build", "test", "greeting"], d, env=env).stderr
+        else:
+            run(["./build", "sum"], d, env=env)
+            assert (d / "bin/libsum.a").exists() and not (d / "bin/demo").exists()
+            assert "2 reused, 2 executed" in run(["./build"], d, env=env).stdout
+            assert run(["./bin/demo"], d).stdout.strip() == "42"
+            assert "4 reused, 0 executed" in run(["./build"], d, env=env).stdout
+        run(["./build", "clean"], d, env=env)
+        assert not any(d.rglob("*.o")) and not (d / "bin/demo").exists()
+    print("Starter recipes: named tests, static archive, selective build and clean OK")
 
 
 def native_example(base):
@@ -972,6 +998,7 @@ if __name__ == "__main__":
         negative(work)
         parallel(work)
         archive(work)
+        starter_examples(work)
         native_example(work)
         differential(work)
         if args.scale:

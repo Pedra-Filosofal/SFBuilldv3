@@ -1,6 +1,6 @@
 /* Optional presentation layer. No command-line state escapes this call. */
 typedef struct {
-    bool json, explain, quiet, query, why, verbose;
+    bool json, explain, quiet, query, why, verbose, doctor;
     size_t position, waiting;
     const SF_Config *cfg;
 } sfz_Display;
@@ -42,13 +42,15 @@ static void sfz_command_line(void *user, size_t i, const char *const *argv) {
         fputc('\n', stderr);
     }
 }
-static const char *sfz_hint(const SF_Event *e) {
+static const char *sfz_hint(const sfz_Display *d, const SF_Event *e) {
     if (e->kind != SF_EV_ERROR || !e->message)
         return NULL;
     if (!strcmp(e->message, "unknown target"))
-        return "Run 'build targets' and use 'build -- <product>'.";
+        return "Run 'build targets' and use 'build <product>' or 'build <source.c>'.";
     if (!strcmp(e->message, "cannot identify tool") || !strcmp(e->message, "C compiler not found"))
-        return "Check PATH, --cc and --linker. Run 'build doctor' to inspect tool resolution.";
+        return d->doctor ? "Check PATH or specify --cc=PATH and --linker=PATH."
+                         : "Check PATH, --cc and --linker. Run 'build doctor' to inspect tool "
+                           "resolution.";
     if (e->diagnostic == SF_DIAG_PROCESS)
         return "Use --verbose to inspect the command and its arguments.";
     if (!strcmp(e->message, "unowned output already exists"))
@@ -69,12 +71,71 @@ static const char *sfz_label(const sfz_Display *d, size_t i, const char *fallbac
     const SF_Task *t = d->cfg->tasks + i;
     return t->policy.discovery != SF_DEP_NONE ? t->inputs[0] : t->output;
 }
+static const char *sfz_why_text(const SF_Explanation *x) {
+    switch (x->reason) {
+    case SF_COLD:
+        return "No previous build";
+    case SF_MISSING:
+        return "Output missing";
+    case SF_PRODUCT_CHANGED:
+        return "Output changed";
+    case SF_FORCED:
+        return "Rebuild required";
+    case SF_BLOCKED:
+        return "Waiting for";
+    case SF_PROVISIONAL:
+        return "Needs validation after --fast";
+    case SF_ACTION_CHANGED:
+        switch (x->coordinate) {
+        case SF_COORD_CONTEXT:
+            return "Build context changed";
+        case SF_COORD_ENVIRONMENT:
+            return "Environment changed";
+        case SF_COORD_DECLARATION:
+            return "Build rule changed";
+        case SF_COORD_TOOLCHAIN:
+            return "Toolchain changed";
+        case SF_COORD_TOOL:
+            return "Tool changed";
+        case SF_COORD_EXECUTOR:
+            return "Executor changed";
+        case SF_COORD_ARGV:
+            return "Command arguments changed";
+        case SF_COORD_SEARCH:
+            return "Files in search directories changed";
+        case SF_COORD_SCOPE:
+            return "Build scope changed";
+        case SF_COORD_INPUT:
+            return x->has_new ? "Input changed" : "Input missing";
+        case SF_COORD_DISCOVERY:
+            if (!x->has_new)
+                return "Dependency missing";
+            return x->path && !strcmp(sf_path_extension(x->path), ".h") ? "Header changed"
+                                                                        : "Dependency changed";
+        default:
+            return "Build inputs or command changed";
+        }
+    default:
+        return sf_reason(x->reason);
+    }
+}
 static void sfz_why_line(sfz_Display *d, const SF_Explanation *x) {
     if (x->reason == SF_BLOCKED)
         d->waiting++;
     if (d->quiet || (x->reason == SF_MATCH && !d->verbose))
         return;
     const char *label = sfz_label(d, x->task, x->path);
+    if (!d->verbose) {
+        fprintf(stderr, "[sf3] %s  %s", label, sfz_why_text(x));
+        if (x->reason == SF_BLOCKED)
+            fprintf(stderr, " %s", sfz_label(d, x->producer, x->path));
+        else if (x->path && strcmp(label, x->path) &&
+                 (x->coordinate == SF_COORD_INPUT || x->coordinate == SF_COORD_DISCOVERY ||
+                  x->coordinate == SF_COORD_TOOL || x->coordinate == SF_COORD_OUTPUT))
+            fprintf(stderr, "  %s", x->path);
+        fputc('\n', stderr);
+        return;
+    }
     fprintf(stderr, "[sf3] %s  %s", label, sf_reason(x->reason));
     if (x->reason == SF_BLOCKED && x->producer != SIZE_MAX) {
         const char *producer = sfz_label(d, x->producer, x->path);
@@ -96,7 +157,7 @@ static void sfz_display(void *user, const SF_Event *e) {
                                         "dispatch", "ticket",     "explain"};
     const char *name = names[e->kind];
     bool warning = e->kind == SF_EV_ERROR || e->kind == SF_EV_WARNING;
-    const char *hint = sfz_hint(e);
+    const char *hint = sfz_hint(d, e);
     /* Advance once per decision, including hidden cache hits. Verify has two passes. */
     bool step = e->total && e->task != SIZE_MAX &&
                 (e->kind == SF_EV_START || e->kind == SF_EV_PLAN || e->kind == SF_EV_REUSE ||

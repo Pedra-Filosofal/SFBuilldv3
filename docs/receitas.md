@@ -22,7 +22,19 @@ int main(int argc, char **argv) {
 }
 ```
 
-`./build --profile=debug -- editor` seleciona o executável do perfil. `./build test` substitui cada argumento inteiro `{app}` pelo caminho do programa e executa os testes na ordem de declaração, sem shell. O primeiro código de falha define o retorno, inclusive com `-k`. Em JSON, cada teste executado gera um evento `test` com nome e código.
+`./build editor --profile=debug` seleciona o executável do perfil. `./build test` substitui cada argumento inteiro `{app}` pelo caminho do programa e executa os testes na ordem de declaração, sem shell. O primeiro código de falha define o retorno, inclusive com `-k`. Em JSON, cada teste executado gera um evento `test` com nome e código.
+
+Use nomes únicos. `./build test --list` lista os testes sem executar as tarefas do projeto. `./build test version` seleciona um teste e `./build test version smoke -k` seleciona os dois. A ordem de declaração prevalece e cada nome é executado uma vez. Um nome desconhecido gera erro de uso antes de compilar o aplicativo. Para um nome que começa com hífen, use `./build test -- -nome`.
+
+Para descobrir o que mudou, rode `./build why editor`. Por exemplo, depois de editar um header já identificado pelo compilador, o terminal pode exibir o trecho abaixo.
+
+```text
+[sf3] src/main.c  Header changed  src/answer.h
+[sf3] app  Waiting for src/main.c
+[sf3] 1 pending, 1 waiting, 0 reusable
+```
+
+`why -v` mostra os nomes técnicos e as tarefas reutilizáveis. A opção `--json` conserva as coordenadas e os digests disponíveis para automação.
 
 Compile a receita uma vez e execute-a na própria pasta, em um projeto confiável. Definir `.recipe.source` permite à CLI recompilar e reiniciar o executável com os mesmos argumentos antes do comando, inclusive para consultas e entre rodadas de `watch`. Ajuda, `init`, `doctor` e `recover` continuam acessíveis sem essa etapa. Sem `.recipe.source`, a atualização é manual. A API `sf_project` ignora as opções da CLI.
 
@@ -57,6 +69,20 @@ Use `SF_ARRAY(&a, SF_Unit, n)` para alocar `n` unidades zeradas e informe a cont
 Para arrays C de tamanho conhecido, `SF_UNITS`, `SF_TARGETS`, `SF_CUSTOM_TASKS`, `SF_OUTPUTS`, `SF_PROJECTIONS` e `SF_TESTS` preenchem o ponteiro e a contagem no inicializador. Veja [o exemplo nativo](../examples/native/build.c). Esses atalhos exigem o array original.
 
 `SF_Request.command` recebe `request.user`, o índice da tarefa e os argumentos expandidos antes do despacho. Os argumentos são emprestados durante a chamada e podem incluir segredos. Copie-os com `sf_arena_args` se precisar retê-los.
+
+### Formatação e caminhos
+
+```c
+SF_Arena a = {0};
+const char *source = sf_arena_fmt(&a, "src/%s.c", "parser.v2");
+const char *dir = sf_arena_parent(&a, source);             // src
+const char *stem = sf_arena_stem(&a, source);             // parser.v2
+const char *ext = sf_path_extension(source);              // .c
+const char *obj = sf_arena_replace_ext(&a, source, ".o"); // src/parser.v2.o
+sf_arena_free(&a);
+```
+
+`sf_path_extension` devolve um ponteiro dentro do caminho original, com o ponto inicial ou uma string vazia se não houver extensão. Um nome como `.config` não tem extensão. `sf_arena_replace_ext` aceita uma extensão com ponto ou a string vazia para removê-la. Esses auxiliares tratam caminhos com `/` e não consultam o disco.
 
 ## Comandos e memória temporária
 
@@ -137,6 +163,35 @@ A seleção de projeção faz parte da ação. Um depfile que repete uma entrada
 Toda saída declarada de um produtor é obrigatória e passa por verificação completa. O consumidor de um produto gerado recebe os metadados do destino instalado. No `verify`, cada rodada valida seus próprios metadados. Na comparação entre as duas rodadas, o motor usa o conteúdo e o modo dos produtos gerados no lugar de suas identidades físicas, que mudam a cada substituição. Alterações nas ferramentas, no ambiente observado e nos diretórios de busca ainda podem exigir execução.
 
 ## Executáveis e bibliotecas
+
+### Biblioteca estática e executável
+
+A [receita de biblioteca](../examples/library/build.c) usa GCC ou Clang e `ar`. O primeiro comando de build gera apenas a biblioteca. O segundo reutiliza a biblioteca e constrói o executável.
+
+```sh
+cd examples/library
+cc -std=c11 -I../../dist build.c -o build
+./build sum
+./build
+./bin/demo
+./build clean
+```
+
+Ao omitir `SF_Unit.object`, o adaptador nativo gera `<estado>.obj/<saída do alvo>/<fonte>.o`. MSVC e clang-cl usam `.obj`. A fonte `src/sum.c` do exemplo vira `.sf-v3/library.obj/bin/libsum.a/src/sum.c.o`. O caminho completo distingue fontes com o mesmo nome em pastas diferentes e a mesma fonte em dois alvos. Para compilar a mesma fonte duas vezes dentro de um único alvo, indique objetos distintos. Caminhos explícitos continuam válidos.
+
+```c
+SF_Unit lib[] = {{.source = "src/sum.c"}};
+SF_Unit app[] = {{.source = "src/main.c"}};
+enum { SUM, DEMO };
+SF_NativeTarget targets[] = {
+    [SUM] = {.kind = SF_ARCHIVE, .output = "bin/libsum.a", SF_UNITS(lib)},
+    [DEMO] = {.output = "bin/demo", SF_UNITS(app), .links = SF_LINKS(&targets[SUM])}
+};
+```
+
+`SF_LINKS` recebe ponteiros para bibliotecas no mesmo array de alvos. Preserve o array no mesmo endereço até o fim da chamada. O adaptador passa os objetos, as bibliotecas referenciadas e os caminhos de `.libraries` ao linker nessa ordem. Declare as dependências diretas na ordem exigida pelo linker. Um arquivo estático (`SF_ARCHIVE`) recebe apenas objetos. O executável ou a biblioteca compartilhada que consome esses objetos é que declara as bibliotecas de link.
+
+### Gerador de fontes
 
 O exemplo `examples/native/build.c` usa o próprio executável da receita como gerador de dois arquivos. A API compila o C gerado, monta uma biblioteca estática e a liga ao aplicativo. Na raiz do pacote, em Linux com GCC e `ar`, rode os comandos abaixo.
 

@@ -170,6 +170,8 @@ static SF_Task sfz_link_target(SF_Arena *a, const SF_NativeTarget *t, const char
     SF_Cmd inputs = {.arena = a}, cmd = {.arena = a};
     for (size_t i = 0; i < t->unit_count; i++)
         sf_cmd_append(&inputs, t->units[i].object);
+    for (size_t i = 0; t->links && t->links[i]; i++)
+        sf_cmd_append(&inputs, t->links[i]->output);
     sf_cmd_extend(&inputs, t->libraries);
     bool archive = t->kind == SF_ARCHIVE;
     const SF_Toolchain *tools = &t->toolchain;
@@ -201,8 +203,9 @@ static SF_Task sfz_link_target(SF_Arena *a, const SF_NativeTarget *t, const char
                                 .toolchain = t->toolchain,
                                 .execution = t->execution}};
 }
-static bool sfz_validate_target(const SF_NativeTarget *t, size_t i, size_t remaining,
+static bool sfz_validate_target(const SF_Native *pr, size_t i, size_t remaining,
                                 const SF_Request *r) {
+    const SF_NativeTarget *t = pr->targets + i;
     const char *path = t->output;
     if ((unsigned)t->kind > SF_SHARED_LIBRARY)
         return sfz_declaration(
@@ -261,7 +264,23 @@ static bool sfz_validate_target(const SF_NativeTarget *t, size_t i, size_t remai
                                t->archiver ? "archiver" : "archive_mode",
                                t->kind == SF_EXECUTABLE ? "SF_EXECUTABLE" : "SF_SHARED_LIBRARY");
     }
-    if (r->mode != SF_CLEAN && !t->unit_count && !sfz_len(t->libraries))
+    for (size_t j = 0; t->links && t->links[j]; j++) {
+        const SF_NativeTarget *lib = t->links[j];
+        /* Do not subtract or dereference a foreign pointer. */
+        uintptr_t slot = ((uintptr_t)lib - (uintptr_t)pr->targets) / sizeof *lib;
+        if (slot >= pr->count || lib != &pr->targets[slot])
+            return sfz_declaration(r, SIZE_MAX, path,
+                                   "targets[%zu].links[%zu] must reference this project's targets",
+                                   i, j);
+        if (lib == t || t->kind == SF_ARCHIVE ||
+            (lib->kind != SF_ARCHIVE && lib->kind != SF_SHARED_LIBRARY))
+            return sfz_declaration(
+                r, SIZE_MAX, path,
+                "targets[%zu].links[%zu] requires a different library and a non-archive consumer",
+                i, j);
+    }
+    if (r->mode != SF_CLEAN && !t->unit_count && !sfz_len(t->libraries) &&
+        !(t->links && t->links[0]))
         return sfz_declaration(r, SIZE_MAX, path, "targets[%zu] expected at least one %s, got none",
                                i, t->kind == SF_ARCHIVE ? "unit" : "unit or library");
     for (size_t j = 0; j < t->unit_count; j++) {
@@ -271,7 +290,7 @@ static bool sfz_validate_target(const SF_NativeTarget *t, size_t i, size_t remai
                 r, SIZE_MAX, path,
                 "targets[%zu].units[%zu].source expected a canonical relative path, got %.120s", i,
                 j, sfz_value_text(u->source));
-        if (!sfz_path(u->object))
+        if (u->object && !sfz_path(u->object))
             return sfz_declaration(
                 r, SIZE_MAX, path,
                 "targets[%zu].units[%zu].object expected a canonical relative path, got %.120s", i,
@@ -301,7 +320,7 @@ static bool sfz_native_init(sfz_Project *p, const SF_Native *pr, const SF_Reques
     size_t n = pr->task_count;
     for (size_t i = 0; i < pr->count; i++) {
         const SF_NativeTarget *t = pr->targets + i;
-        if (!sfz_validate_target(t, i, SFZ_MAX - n, r))
+        if (!sfz_validate_target(pr, i, SFZ_MAX - n, r))
             return false;
         n += t->unit_count + 1;
     }
@@ -337,11 +356,26 @@ static bool sfz_native_init(sfz_Project *p, const SF_Native *pr, const SF_Reques
                 return sfz_error(r, SF_DIAG_OBSERVATION, SIZE_MAX, t->output,
                                  "C compiler not found");
         }
+        SF_NativeTarget resolved = *t;
+        SF_Unit *units = NULL;
         for (size_t j = 0; j < t->unit_count; j++) {
-            tasks[at] = sfz_compile_unit(a, t, t->units + j, cc, pr->includes);
+            if (!t->units[j].object) {
+                if (!units) {
+                    units = SF_ARRAY(a, SF_Unit, t->unit_count);
+                    memcpy(units, t->units, t->unit_count * sizeof *units);
+                    resolved.units = units;
+                }
+                units[j].object =
+                    sf_arena_fmt(a, "%s.obj/%s/%s%s", pr->state, t->output, units[j].source,
+                                 t->toolchain.driver == SF_DRIVER_GNU ? ".o" : ".obj");
+                if (!units[j].object)
+                    return sfz_declaration(r, SIZE_MAX, t->output,
+                                           "cannot format object path for unit %zu", j);
+            }
+            tasks[at] = sfz_compile_unit(a, t, resolved.units + j, cc, pr->includes);
             tasks[at++].policy.always_run = p->unbounded[unit++];
         }
-        tasks[at++] = sfz_link_target(a, t, cc);
+        tasks[at++] = sfz_link_target(a, &resolved, cc);
     }
     return true;
 }

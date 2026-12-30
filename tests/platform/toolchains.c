@@ -20,6 +20,9 @@ static SF_Result check(const SF_Config *cfg, void *user) {
     SF_Driver driver = *(const SF_Driver *)user;
     const SF_Task *t = cfg->tasks;
     assert(cfg->count == 4 && t[0].policy.toolchain.driver == driver);
+    assert(!strcmp(t[0].output, "db.obj/bin/answer.lib/src/f.c.obj"));
+    assert(!strcmp(t[1].inputs[0], t[0].output));
+    assert(!strcmp(t[3].inputs[1], t[1].output));
     assert(t[0].policy.discovery == (driver == SF_DRIVER_MSVC ? SF_DEP_MSVC : SF_DEP_GNU));
     assert(!strcmp(t[0].argv[1], "/DVALUE=7") && !strcmp(t[0].argv[2], "/I"));
     assert(!strcmp(t[1].argv[2], "/OUT:{out}") && !strcmp(t[3].argv[2], "/OUT:{out}"));
@@ -38,7 +41,7 @@ int main(int argc, char **argv) {
     put("src/f.c", "#include \"answer.h\"\nint f(void){return VALUE+N;}\n");
     put("my headers/answer.h", "#define N 3\n");
     put("src/main.c", "int f(void); int entry(void){return f();}\n");
-    SF_Unit a = {.source = "src/f.c", .object = "bin/f.obj"};
+    SF_Unit a = {.source = "src/f.c"};
     SF_Unit b = {.source = "src/main.c", .object = "bin/main.obj"};
     SF_NativeTarget targets[] = {{.kind = SF_ARCHIVE,
                                   .units = &a,
@@ -49,7 +52,7 @@ int main(int argc, char **argv) {
                                   .units = &b,
                                   .unit_count = 1,
                                   .output = "bin/demo.exe",
-                                  .libraries = SF_ARGS("bin/answer.lib"),
+                                  .links = SF_LINKS(&targets[0]),
                                   .toolchain = tools,
                                   .link_flags = SF_ARGS("/entry:entry", "/nodefaultlib",
                                                         "/subsystem:console", "/incremental:no")}};

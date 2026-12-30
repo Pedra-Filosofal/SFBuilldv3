@@ -35,6 +35,8 @@ char *sf_path_join(const char *dir, const char *name);
 char *sf_path_parent(const char *path);
 const char *sf_path_name(const char *path);
 /* borrowed, final component */
+const char *sf_path_extension(const char *path);
+/* Borrowed, includes the dot, empty for names without an extension. */
 bool sf_mkdirs(const char *path);
 SF_Result sf_copy_file(const char *source, const char *destination);
 SF_Result sf_copy_tree(const char *source, const char *destination);

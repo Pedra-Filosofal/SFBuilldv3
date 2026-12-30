@@ -1,4 +1,22 @@
 #include <stdarg.h>
+char *sf_arena_fmt(SF_Arena *arena, const char *format, ...) {
+    if (!arena || !format)
+        return NULL;
+    va_list ap, copy;
+    va_start(ap, format);
+    va_copy(copy, ap);
+    int n = vsnprintf(NULL, 0, format, copy);
+    va_end(copy);
+    char *out = NULL;
+    if (n >= 0) {
+        size_t size = (size_t)n + 1;
+        out = sfz_alloc(arena, size, 1);
+        if (vsnprintf(out, size, format, ap) != n)
+            out = NULL;
+    }
+    va_end(ap);
+    return out;
+}
 #define SFZ_MAX 1000000u
 static bool sfz_nonempty(const char *s) {
     return s && *s;

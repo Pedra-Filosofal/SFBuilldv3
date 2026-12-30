@@ -149,6 +149,7 @@ def windows_tests(work, cc):
     if stats["event"] != "stats" or stats["started"] != 0 or stats["reused"] != 3:
         raise SystemExit(f"Unexpected incremental build: {stats}")
     build("verify")
+    build("test", "greeting")
     build("clean")
     print("Windows suite OK (hello reused all three tasks)")
 
@@ -167,8 +168,9 @@ def main():
         sp.run([exe], cwd=exe.parent, check=True)
         if args.suite in ("native", "all"):
             if os.name == "nt" or sys.platform == "darwin":
-                exe = compile_test(work, "tests/integration/arena.c", args.cc)
-                sp.run([exe], cwd=exe.parent, check=True)
+                for name in ("arena", "native_paths"):
+                    exe = compile_test(work, f"tests/integration/{name}.c", args.cc)
+                    sp.run([exe], cwd=exe.parent, check=True)
                 sp.run([sys.executable, root / "tests/cli_ux.py", args.cc], check=True)
             if os.name == "nt":
                 windows_tests(work, args.cc)
