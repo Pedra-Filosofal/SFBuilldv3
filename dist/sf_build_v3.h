@@ -17,6 +17,7 @@
 #define SF_BUILD_VERSION "3.0.0-alpha.6"
 /* Block-scoped C compound literal. Keep its enclosing block alive for the call. */
 #define SF_ARGS(...) ((const char *const[]){__VA_ARGS__, NULL})
+#define SF_LITERAL_ARGS(...) ((const size_t[]){__VA_ARGS__, SIZE_MAX})
 /* Zero-initialize, never copy a live owner. Addresses remain stable until
    rewind or sf_arena_free. Zero-size requests return NULL.
    As elsewhere in this library, exhaustion or size overflow is fatal. */
@@ -176,6 +177,10 @@ typedef struct {
     size_t output_count;
     const SF_Projection *projections; /* one per input, or NULL for all DEFAULT */
     size_t projection_count;
+    /* Exact argv matches to other tasks' products require inputs. For data
+       collisions only, list increasing zero-based indices ending in SIZE_MAX.
+       Reserved output and discovery placeholders cannot be marked literal. */
+    const size_t *literal_args;
 } SF_Task;
 typedef struct {
     const char *state; /* private state directory, disjoint from all products and inputs */
@@ -2734,6 +2739,19 @@ static bool sfz_error(const SF_Request *r, SF_Diagnostic diagnostic, size_t i, c
     }
     return false;
 }
+/* Variable-length diagnostics for graph paths and ambiguous selections. */
+typedef struct {
+    char *text;
+    size_t len, cap;
+} sfz_Message;
+static void sfz_message_append(sfz_Message *m, const char *s) {
+    size_t n = strlen(s);
+    if (n >= SIZE_MAX - m->len)
+        sf_priv_oom();
+    m->text = sf_priv_reserve(m->text, &m->cap, m->len + n + 1, 1, 128);
+    memcpy(m->text + m->len, s, n + 1);
+    m->len += n;
+}
 /* The observer borrows the diagnostic only for the duration of the callback. */
 static bool sfz_declaration(const SF_Request *r, size_t task, const char *path, const char *fmt,
                             ...) {
@@ -3424,7 +3442,7 @@ typedef struct {
 } sfz_Product;
 typedef struct {
     sfz_Map producer;  /* name -> product slot, not task index */
-    sfz_Map *declared; /* larger explicit input sets for depfile membership */
+    sfz_Map *declared; /* larger explicit input sets for argv and depfile membership */
     size_t task_count;
     sfz_Product *out;
     size_t *first, products, wanted_products;
@@ -3517,6 +3535,19 @@ static size_t sfz_prefix(const SF_Task *t, const char *arg) {
         return 5;
     return !strcmp(arg, "/clang:{dep}") ? 7 : 0;
 }
+/* Shared by declaration and profile rebasing. Only entire arguments count. */
+static size_t sfz_arg_product(const sfz_Graph *g, size_t task, const SF_Task *t, size_t j,
+                              const size_t **literal) {
+    const char *arg = t->argv[j];
+    if (j && (sfz_prefix(t, arg) || sfz_out_index(arg) != SIZE_MAX || !strcmp(arg, "{dep}")))
+        return SIZE_MAX;
+    if (*literal && **literal == j) {
+        (*literal)++;
+        return SIZE_MAX;
+    }
+    size_t slot = sfz_lookup(&g->producer, arg);
+    return slot != SIZE_MAX && g->out[slot].owner != task ? slot : SIZE_MAX;
+}
 static bool sfz_placeholders(const SF_Task *t, size_t count, bool *seen, const SF_Request *r,
                              size_t i, const char *path) {
     size_t dep = 0;
@@ -3604,6 +3635,38 @@ static bool sfz_recipe(const SF_Task *t, size_t count, const SF_Request *r, size
         free(seen);
     return ok;
 }
+/* After Kahn's pass every remaining node has a remaining predecessor.
+   Follow one per node to discard any tail. The builder sorts consumers
+   first, so reverse its witness to always print "depends on" arrows. */
+typedef struct {
+    const char *name;
+    size_t prev, next;
+} sfz_CycleNode;
+static bool sfz_cycle(const SF_Request *r, const char *prefix, sfz_CycleNode *nodes, size_t n,
+                      size_t start, bool reverse) {
+    for (size_t k = 0; k < n; k++)
+        start = nodes[start].prev;
+    size_t first = start, i = start;
+    do {
+        if (i < first)
+            first = i;
+        size_t prev = nodes[i].prev;
+        nodes[prev].next = i;
+        i = prev;
+    } while (i != start);
+    sfz_Message message = {0};
+    sfz_message_append(&message, prefix);
+    i = first;
+    do {
+        sfz_message_append(&message, nodes[i].name);
+        sfz_message_append(&message, " -> ");
+        i = reverse ? nodes[i].next : nodes[i].prev;
+    } while (i != first);
+    sfz_message_append(&message, nodes[first].name);
+    sfz_error(r, SF_DIAG_ORDER, SIZE_MAX, NULL, message.text);
+    free(message.text);
+    return false;
+}
 static bool sfz_declare(const SF_Config *c, const SF_Request *r, sfz_Graph *g) {
     size_t n = c->count;
     if (!n || n > SFZ_MAX)
@@ -3674,7 +3737,7 @@ static bool sfz_declare(const SF_Config *c, const SF_Request *r, sfz_Graph *g) {
     size_t ne = 0;
     for (size_t i = 0; i < n; i++) {
         const SF_Task *t = c->tasks + i;
-        bool index = t->policy.discovery != SF_DEP_NONE && sfz_len(t->inputs) > SFZ_INDEX_THRESHOLD;
+        bool index = sfz_len(t->inputs) > SFZ_INDEX_THRESHOLD;
         if (index && !g->declared)
             g->declared = sf_priv_zero(n, sizeof *g->declared);
         for (size_t j = 0; t->inputs && t->inputs[j]; j++) {
@@ -3700,6 +3763,23 @@ static bool sfz_declare(const SF_Config *c, const SF_Request *r, sfz_Graph *g) {
                 ne++;
             }
         }
+        const size_t *literal = t->literal_args;
+        const char *path = g->out[g->first[i]].path;
+        for (size_t j = 0; t->argv[j]; j++) {
+            size_t slot = sfz_arg_product(g, i, t, j, &literal);
+            if (slot != SIZE_MAX &&
+                !sfz_declared(&(SF_Context){.cfg = c, .graph = g}, i, t->argv[j]))
+                return sfz_declaration(
+                    r, i, path,
+                    "argv[%zu] references product '%.120s' of task %zu. Add it to inputs "
+                    "or mark a literal with .literal_args = SF_LITERAL_ARGS(%zu)",
+                    j, t->argv[j], g->out[slot].owner, j);
+        }
+        if (literal && *literal != SIZE_MAX)
+            return sfz_declaration(
+                r, i, path,
+                "invalid literal_args index %zu. Use increasing argv indices and skip placeholders",
+                *literal);
     }
     for (size_t i = 1; i <= n; i++)
         g->offset[i] += g->offset[i - 1];
@@ -3725,9 +3805,24 @@ static bool sfz_declare(const SF_Config *c, const SF_Request *r, sfz_Graph *g) {
             if (!--work[g->edges[k]])
                 g->order[tail++] = g->edges[k];
     }
+    if (tail != n && r->observer.emit) {
+        sfz_CycleNode *nodes = sf_priv_zero(n, sizeof *nodes);
+        size_t start = SIZE_MAX;
+        for (size_t i = 0; i < n; i++) {
+            if (!work[i])
+                continue;
+            if (start == SIZE_MAX)
+                start = i;
+            nodes[i].name = g->out[g->first[i]].path;
+            for (size_t k = g->offset[i]; k < g->offset[i + 1]; k++)
+                nodes[g->edges[k]].prev = i;
+        }
+        sfz_cycle(r, "dependency cycle: ", nodes, n, start, false);
+        free(nodes);
+    }
     free(work);
     if (tail != n)
-        return sfz_error(r, SF_DIAG_ORDER, SIZE_MAX, NULL, "dependency cycle");
+        return false;
     bool all = !r->targets || !r->targets[0];
     for (size_t j = 0; r->targets && r->targets[j]; j++) {
         size_t i = sfz_owner(g, r->targets[j]);
@@ -7058,7 +7153,7 @@ typedef struct {
     char *cc;
     bool *unbounded;
     size_t custom;
-    const SF_NativeTarget **links; /* CLI metadata for link and archive tasks */
+    const SF_NativeTarget **owners; /* CLI target for each native task */
 } sfz_Project;
 static void sfz_project_free(sfz_Project *p) {
     sf_paths_free(&p->sources);
@@ -7221,9 +7316,17 @@ static SF_Task sfz_compile_unit(SF_Arena *a, const SF_NativeTarget *t, const SF_
     else
         sf_cmd_append(&args, "-c", u->source, "-o", "{out}");
     sf_cmd_extend(&args, sfz_dependency_flags(driver));
+    /* GNU -MT names a depfile rule, even when the project produces "sf". */
+    size_t *literal = NULL;
+    if (!cl) {
+        literal = SF_ARRAY(a, size_t, 2);
+        literal[0] = args.count - 1;
+        literal[1] = SIZE_MAX;
+    }
     return (SF_Task){.output = u->object,
                      .inputs = inputs.argv,
                      .argv = args.argv,
+                     .literal_args = literal,
                      .policy = {.discovery = driver == SF_DRIVER_MSVC ? SF_DEP_MSVC : SF_DEP_GNU,
                                 .toolchain = t->toolchain,
                                 .execution = t->execution}};
@@ -7236,6 +7339,7 @@ static SF_Task sfz_link_target(SF_Arena *a, const SF_NativeTarget *t, const char
         sf_cmd_append(&inputs, t->links[i]->output);
     sf_cmd_extend(&inputs, t->libraries);
     bool archive = t->kind == SF_ARCHIVE;
+    static const size_t ar_mode[] = {1, SIZE_MAX}; /* rcs or rcsD */
     const SF_Toolchain *tools = &t->toolchain;
     const char *ar = t->archiver ? t->archiver : tools->archiver;
     const char *ld = t->linker ? t->linker : tools->linker;
@@ -7261,6 +7365,7 @@ static SF_Task sfz_link_target(SF_Arena *a, const SF_NativeTarget *t, const char
     return (SF_Task){.output = t->output,
                      .inputs = inputs.argv,
                      .argv = cmd.argv,
+                     .literal_args = archive && tools->driver == SF_DRIVER_GNU ? ar_mode : NULL,
                      .policy = {.publication = t->kind == SF_EXECUTABLE ? SF_PROGRAM : SF_FILE,
                                 .toolchain = t->toolchain,
                                 .execution = t->execution}};
@@ -7742,8 +7847,8 @@ void sf_target_link_flags(SF_Target *t, const char *const *flags) {
 void sf_link(SF_Target *t, SF_Target *lib) {
     if (!t)
         return;
-    if (!lib || lib == t || lib->owner != t->owner || lib->kind == SF_EXECUTABLE) {
-        t->owner->error = "sf_link requires another library in the same builder";
+    if (!lib || lib->owner != t->owner || lib->kind == SF_EXECUTABLE) {
+        t->owner->error = "sf_link requires a library in the same builder";
         return;
     }
     sfz_LinkNode *edge = SF_ARRAY(&t->owner->storage, sfz_LinkNode, 1);
@@ -7820,8 +7925,22 @@ static bool sfz_builder_links(const SF_Builder *b, SF_NativeTarget *out, SF_Aren
         for (sfz_LinkNode *e = queue[i]->links; e; e = e->next)
             if (!--degree[e->lib->index])
                 queue[tail++] = e->lib;
-    if (tail != b->count)
-        return sfz_error(r, SF_DIAG_ORDER, SIZE_MAX, NULL, "library dependency cycle");
+    if (tail != b->count) {
+        if (!r->observer.emit)
+            return false;
+        sfz_CycleNode *nodes = SF_ARRAY(a, sfz_CycleNode, b->count);
+        size_t start = SIZE_MAX;
+        for (SF_Target *t = b->first; t; t = t->next) {
+            if (!degree[t->index])
+                continue;
+            if (start == SIZE_MAX)
+                start = t->index;
+            nodes[t->index].name = t->name;
+            for (sfz_LinkNode *e = t->links; e; e = e->next)
+                nodes[e->lib->index].prev = t->index;
+        }
+        return sfz_cycle(r, "library dependency cycle: ", nodes, b->count, start, true);
+    }
     for (SF_Target *t = b->first; t; t = t->next) {
         if (t->kind == SF_ARCHIVE || !t->links)
             continue;
@@ -7942,6 +8061,25 @@ static void sfz_json_string(FILE *f, const char *s) {
 /* ---------------- report ---------------- */
 /* Query output uses JSON Lines. Do not print the environment or, without
    explicit opt-in, command arguments that might carry build secrets. */
+typedef struct {
+    bool json, explain, quiet, query, why, verbose, doctor, show_argv;
+    size_t position, waiting;
+    const sfz_Project *project;
+} sfz_Display;
+static const char *sfz_target_name(const sfz_Display *d, size_t i) {
+    const sfz_Project *p = d->project;
+    if (!p || i >= p->cfg.count || !p->owners || !p->owners[i])
+        return NULL;
+    const SF_NativeTarget *t = p->owners[i];
+    return t->name ? t->name : t->output;
+}
+static void sfz_json_target(FILE *f, const sfz_Display *d, const char *key, size_t i) {
+    const char *name = sfz_target_name(d, i);
+    if (name) {
+        fprintf(f, ",\"%s\":", key);
+        sfz_json_string(f, name);
+    }
+}
 static const char *sfz_bool(bool value) {
     return value ? "true" : "false";
 }
@@ -7963,7 +8101,9 @@ static void sfz_json_list(FILE *f, const char *const *v, size_t n) {
     }
     fputc(']', f);
 }
-static void sfz_json_explanation(FILE *f, const SF_Explanation *d) {
+static void sfz_json_explanation(FILE *f, const SF_Explanation *d, const sfz_Display *display) {
+    sfz_json_target(f, display, "producer_target", d->producer);
+    sfz_json_target(f, display, "root_target", d->root_task);
     static const char *const projection[] = {"default", "content", "stamp", "exists"};
     fprintf(f, ",\"coordinate\":\"%s\",\"cause_path\":", sf_coordinate(d->coordinate));
     sfz_json_string(f, d->path);
@@ -8002,7 +8142,9 @@ static bool sfz_provenance_json(void *user, const SF_Provenance *p) {
            sfz_bool(p->predicted_current), sfz_truth_json(p->action_equal),
            sfz_truth_json(p->result_equal));
     sfz_json_string(stdout, sf_reason(p->explanation->reason));
-    sfz_json_explanation(stdout, p->explanation);
+    const sfz_Display *display = user;
+    sfz_json_target(stdout, display, "target", p->task);
+    sfz_json_explanation(stdout, p->explanation, display);
     fputs(",\"historical_action\":", stdout);
     sfz_json_digest(stdout, old ? &old->action : NULL);
     fputs(",\"historical_result\":", stdout);
@@ -8025,7 +8167,7 @@ static bool sfz_provenance_json(void *user, const SF_Provenance *p) {
     sfz_json_digest(stdout, &p->tool_digest);
     fputs(",\"argv_digest\":", stdout);
     sfz_json_digest(stdout, &p->argv_digest);
-    if (*(const bool *)user) {
+    if (display->show_argv) {
         fputs(",\"argv\":", stdout);
         sfz_json_list(stdout, t->argv, sfz_len(t->argv));
     }
@@ -8051,12 +8193,11 @@ static bool sfz_certificate_path(const SF_Config *cfg, const char *p) {
 
 /* ---------------- terminal ---------------- */
 /* Optional presentation layer. No command-line state escapes this call. */
-typedef struct {
-    bool json, explain, quiet, query, why, verbose, doctor;
-    size_t position, waiting, custom;
-    const SF_Config *cfg;
-    const SF_NativeTarget **links;
-} sfz_Display;
+static void sfz_print_target(const sfz_Display *d, size_t i) {
+    const char *name = sfz_target_name(d, i);
+    if (name)
+        fprintf(stderr, "[%s] ", name);
+}
 static double sfz_clock_ms(void) {
 #ifdef _WIN32
     LARGE_INTEGER stamp, rate;
@@ -8080,11 +8221,14 @@ static void sfz_command_line(void *user, size_t i, const char *const *argv) {
             fputs("null", stderr);
         else
             fprintf(stderr, "%zu", i);
+        sfz_json_target(stderr, d, "target", i);
         fputs(",\"argv\":", stderr);
         sfz_json_list(stderr, argv, sfz_len(argv));
         fputs("}\n", stderr);
     } else {
-        fputs("[sf3] $", stderr);
+        fputs("[sf3] ", stderr);
+        sfz_print_target(d, i);
+        fputc('$', stderr);
         for (size_t j = 0; argv[j]; j++) {
             fputc(' ', stderr);
             if (!*argv[j] || strpbrk(argv[j], " \t\r\n\""))
@@ -8119,12 +8263,12 @@ static const char *sfz_hint(const sfz_Display *d, const SF_Event *e) {
     return NULL;
 }
 static const char *sfz_label(const sfz_Display *d, size_t i, const char *fallback) {
-    if (!d->cfg || i >= d->cfg->count)
+    if (!d->project || i >= d->project->cfg.count)
         return fallback;
-    const SF_Task *t = d->cfg->tasks + i;
-    return i >= d->custom && t->policy.discovery != SF_DEP_NONE ? t->inputs[0]
-           : t->output                                          ? t->output
-                                                                : t->outputs[0].path;
+    const SF_Task *t = d->project->cfg.tasks + i;
+    return i >= d->project->custom && t->policy.discovery != SF_DEP_NONE ? t->inputs[0]
+           : t->output                                                   ? t->output
+                                                                         : t->outputs[0].path;
 }
 static const char *sfz_why_text(const SF_Explanation *x) {
     switch (x->reason) {
@@ -8180,21 +8324,27 @@ static void sfz_why_line(sfz_Display *d, const SF_Explanation *x) {
     if (d->quiet || (x->reason == SF_MATCH && !d->verbose))
         return;
     const char *label = sfz_label(d, x->task, x->path);
+    fputs("[sf3] ", stderr);
+    sfz_print_target(d, x->task);
     if (!d->verbose) {
-        fprintf(stderr, "[sf3] %s  %s", label, sfz_why_text(x));
-        if (x->reason == SF_BLOCKED)
-            fprintf(stderr, " %s", sfz_label(d, x->producer, x->path));
-        else if (x->path && strcmp(label, x->path) &&
-                 (x->coordinate == SF_COORD_INPUT || x->coordinate == SF_COORD_DISCOVERY ||
-                  x->coordinate == SF_COORD_TOOL || x->coordinate == SF_COORD_OUTPUT))
+        fprintf(stderr, "%s  %s", label, sfz_why_text(x));
+        if (x->reason == SF_BLOCKED) {
+            fputc(' ', stderr);
+            sfz_print_target(d, x->producer);
+            fputs(sfz_label(d, x->producer, x->path), stderr);
+        } else if (x->path && strcmp(label, x->path) &&
+                   (x->coordinate == SF_COORD_INPUT || x->coordinate == SF_COORD_DISCOVERY ||
+                    x->coordinate == SF_COORD_TOOL || x->coordinate == SF_COORD_OUTPUT))
             fprintf(stderr, "  %s", x->path);
         fputc('\n', stderr);
         return;
     }
-    fprintf(stderr, "[sf3] %s  %s", label, sf_reason(x->reason));
+    fprintf(stderr, "%s  %s", label, sf_reason(x->reason));
     if (x->reason == SF_BLOCKED && x->producer != SIZE_MAX) {
         const char *producer = sfz_label(d, x->producer, x->path);
-        fprintf(stderr, " <- %s", producer);
+        fputs(" <- ", stderr);
+        sfz_print_target(d, x->producer);
+        fputs(producer, stderr);
         if (x->root_path && x->root_coordinate != SF_COORD_NONE && strcmp(producer, x->root_path))
             fprintf(stderr, " [%s] %s", sf_coordinate(x->root_coordinate), x->root_path);
     } else if (x->coordinate != SF_COORD_NONE) {
@@ -8226,6 +8376,7 @@ static void sfz_display(void *user, const SF_Event *e) {
             fputs("null", f);
         else
             fprintf(f, "%zu", e->task);
+        sfz_json_target(f, d, "target", e->task);
         fprintf(f, ",\"total\":%zu", e->total);
         if (step)
             fprintf(f, ",\"current\":%zu", d->position);
@@ -8234,7 +8385,7 @@ static void sfz_display(void *user, const SF_Event *e) {
         fputs(",\"detail\":", f);
         sfz_json_string(f, e->message);
         if (e->explanation)
-            sfz_json_explanation(f, e->explanation);
+            sfz_json_explanation(f, e->explanation, d);
         if (e->diagnostic != SF_DIAG_NONE)
             fprintf(f, ",\"diagnostic\":\"%s\"", sf_diagnostic(e->diagnostic));
         if (hint) {
@@ -8245,21 +8396,24 @@ static void sfz_display(void *user, const SF_Event *e) {
     } else if (d->why && !warning) {
         if (e->explanation)
             sfz_why_line(d, e->explanation);
-    } else if (e->kind == SF_EV_START && !d->quiet && !d->explain && d->cfg &&
-               e->task < d->cfg->count) {
-        const SF_Task *t = d->cfg->tasks + e->task;
-        fprintf(stderr, "[sf3] [%zu/%zu] %-4s %s\n", d->position, e->total,
-                e->task < d->custom                                                      ? "TASK"
-                : d->links && d->links[e->task] && d->links[e->task]->kind == SF_ARCHIVE ? "AR"
-                : t->policy.discovery == SF_DEP_NONE                                     ? "LINK"
-                                                                                         : "CC",
-                sfz_label(d, e->task, e->path));
+    } else if (e->kind == SF_EV_START && !d->quiet && !d->explain && d->project &&
+               e->task < d->project->cfg.count) {
+        const SF_Task *t = d->project->cfg.tasks + e->task;
+        const SF_NativeTarget *owner = d->project->owners ? d->project->owners[e->task] : NULL;
+        const char *action = e->task < d->project->custom         ? "TASK"
+                             : t->policy.discovery != SF_DEP_NONE ? "CC"
+                             : owner && owner->kind == SF_ARCHIVE ? "AR"
+                                                                  : "LINK";
+        fprintf(stderr, "[sf3] [%zu/%zu] %-4s ", d->position, e->total, action);
+        sfz_print_target(d, e->task);
+        fprintf(stderr, "%s\n", sfz_label(d, e->task, e->path));
     } else if (warning ||
                (!d->quiet && (d->explain || e->kind == SF_EV_START || e->kind == SF_EV_PLAN ||
                               e->kind == SF_EV_RESTORE || e->kind == SF_EV_REMOVE))) {
         fputs("[sf3] ", stderr);
         if (step)
             fprintf(stderr, "[%zu/%zu] ", d->position, e->total);
+        sfz_print_target(d, e->task);
         fputs(name, stderr);
         if (e->diagnostic != SF_DIAG_NONE)
             fprintf(stderr, " [%s]", sf_diagnostic(e->diagnostic));
@@ -8273,9 +8427,12 @@ static void sfz_display(void *user, const SF_Event *e) {
             const SF_Explanation *x = e->explanation;
             if (x->coordinate != SF_COORD_NONE)
                 fprintf(stderr, " [%s] %s", sf_coordinate(x->coordinate), x->path);
-            if (x->root_task != x->task)
-                fprintf(stderr, " <- task %zu [%s] %s", x->root_task,
-                        sf_coordinate(x->root_coordinate), x->root_path);
+            if (x->root_task != x->task) {
+                fputs(" <- ", stderr);
+                sfz_print_target(d, x->root_task);
+                fprintf(stderr, "task %zu [%s] %s", x->root_task, sf_coordinate(x->root_coordinate),
+                        x->root_path);
+            }
         }
         if (e->code && e->kind == SF_EV_FINISH)
             fprintf(stderr, " exit=%d", e->code);
@@ -8304,6 +8461,7 @@ static int sfz_usage(sfz_Display *display, const char *message, const char *valu
    All commands lower the same view, including queries and certificates. */
 typedef struct {
     const SF_Native *native;
+    sfz_Display *display;
     const char *prefix;
 } sfz_Front;
 static const char **sfz_flags(SF_Arena *a, const char *const *base, const char *const *extra) {
@@ -8402,26 +8560,30 @@ static const char *const *sfz_rebase_list(SF_Arena *a, const char *const *items,
     if (!items)
         return NULL;
     const char **list = sfz_vector(a, sfz_len(items));
+    const SF_Task *t = cfg ? cfg->tasks + task : NULL;
+    const size_t *literal = t ? t->literal_args : NULL;
     for (size_t i = 0; items[i]; i++) {
-        size_t j = sfz_lookup(&g->producer, items[i]);
-        if (j != SIZE_MAX && cfg &&
-            !sfz_declared(&(SF_Context){.cfg = cfg, .graph = g}, task, items[i]))
-            j = SIZE_MAX;
+        size_t j =
+            t ? sfz_arg_product(g, task, t, i, &literal) : sfz_lookup(&g->producer, items[i]);
         list[i] = j == SIZE_MAX ? items[i] : paths[j];
     }
     return list;
 }
 static bool sfz_cli_load(sfz_Project *built, SF_Project p, sfz_Front front, const SF_Request *r) {
+    front.display->project = built;
     if (!front.native)
         return sfz_project_init(built, p, r);
     if (!sfz_native_init(built, front.native, r))
         return false;
     if (front.native->count) {
-        built->links = SF_ARRAY(&built->storage, const SF_NativeTarget *, built->cfg.count);
+        built->owners = SF_ARRAY(&built->storage, const SF_NativeTarget *, built->cfg.count);
         size_t k = 0;
-        for (size_t i = built->custom; i < built->cfg.count; i++)
+        /* Each target emits its compile tasks followed by one link or archive. */
+        for (size_t i = built->custom; i < built->cfg.count; i++) {
+            built->owners[i] = front.native->targets + k;
             if (built->cfg.tasks[i].policy.discovery == SF_DEP_NONE)
-                built->links[i] = front.native->targets + k++;
+                k++;
+        }
     }
     if (!front.prefix && !built->custom)
         return true;
@@ -8457,6 +8619,10 @@ static bool sfz_cli_load(sfz_Project *built, SF_Project p, sfz_Front front, cons
     }
     sfz_graph_free(&g);
     return ok;
+}
+static void sfz_cli_unload(sfz_Project *built, sfz_Front front) {
+    front.display->project = NULL;
+    sfz_project_free(built);
 }
 static const char *sfz_cli_path(SF_Arena *a, sfz_Front front, const char *path) {
     return front.prefix ? sf_arena_join(a, front.prefix, path) : path;
@@ -8523,6 +8689,9 @@ static int sfz_child(char **args, const SF_Request *r) {
     sfz_error(r, SF_DIAG_PROCESS, SIZE_MAX, args[0], "cannot start or wait for command");
     return 1;
 }
+static bool sfz_later(struct timespec a, struct timespec b) {
+    return a.tv_sec > b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec > b.tv_nsec);
+}
 static SF_Result sfz_recipe_state(const SF_Recipe *recipe, const sf_priv_Stat *image,
                                   SF_Digest *identity, const SF_Request *r) {
     sf_priv_Hash hash = sf_priv_hash_init();
@@ -8537,9 +8706,8 @@ static SF_Result sfz_recipe_state(const SF_Recipe *recipe, const sf_priv_Stat *i
             return SF_ERROR;
         }
         sfz_stat_hash(&hash, &st);
-        struct timespec t = sf_priv_mtime(&st);
-        if (t.tv_sec > compiled.tv_sec ||
-            (t.tv_sec == compiled.tv_sec && t.tv_nsec > compiled.tv_nsec))
+        /* Copying or restoring a file can preserve its old modification time. */
+        if (sfz_later(sf_priv_mtime(&st), compiled) || sfz_later(sf_priv_ctime(&st), compiled))
             dirty = true;
         path = recipe->inputs ? recipe->inputs[i] : NULL;
     }
@@ -8761,7 +8929,8 @@ static int sfz_doctor(SF_Project p, sfz_Front front, const SF_Request *r) {
             const SF_Task *t = cfg->tasks + i;
             bool compile = i >= built.custom && t->policy.discovery != SF_DEP_NONE;
             sources += compile;
-            bool archive = built.links && built.links[i] && built.links[i]->kind == SF_ARCHIVE;
+            bool archive =
+                !compile && built.owners && built.owners[i] && built.owners[i]->kind == SF_ARCHIVE;
             const char *label = i < built.custom ? "Task tool"
                                 : compile        ? "Compiler"
                                 : archive        ? "Archiver"
@@ -8772,7 +8941,7 @@ static int sfz_doctor(SF_Project p, sfz_Front front, const SF_Request *r) {
             } else if (!front.native && !compile)
                 puts("Linker       uses compiler");
             if (i >= built.custom && !compile) {
-                const char *name = built.links ? built.links[i]->name : NULL;
+                const char *name = built.owners ? built.owners[i]->name : NULL;
                 printf("Output       %s%s%s\n", name ? name : "", name ? " -> " : "", t->output);
             }
         }
@@ -8793,7 +8962,7 @@ static int sfz_doctor(SF_Project p, sfz_Front front, const SF_Request *r) {
         if (!sfz_fenced(guard))
             ok = sfz_error(r, SF_DIAG_REMOTE, SIZE_MAX, guard, "unconfirmed remote work");
     }
-    sfz_project_free(&built);
+    sfz_cli_unload(&built, front);
     return !ok || ferror(stdout);
 }
 static int sfz_test_cli(const SF_Project *p, const SF_Request *r, sfz_Display *d) {
@@ -9004,7 +9173,7 @@ static int sfz_certificate_cli(SF_Project p, sfz_Front front, SF_Request r, bool
         sfz_error(&r, SF_DIAG_CERTIFICATE, SIZE_MAX, path, "invalid or missing certificate");
 done:
     sf_certificate_free(cert);
-    sfz_project_free(&built);
+    sfz_cli_unload(&built, front);
     const char *status = result == SF_PENDING ? "pending"
                          : result == SF_ERROR ? "error"
                          : issue              ? "issued"
@@ -9164,9 +9333,23 @@ static bool sfz_cli_targets(sfz_Project *built, SF_Project p, sfz_Front front, S
         else if (sfz_lookup(&products, s) != SIZE_MAX)
             targets[i] = sfz_cli_path(a, front, s);
         else if (j == SIZE_MAX - 1) {
-            ok = sfz_error(
-                r, SF_DIAG_DECLARATION, SIZE_MAX, s,
-                "source belongs to multiple targets, select an object from 'build targets'");
+            sfz_Message message = {0};
+            sfz_message_append(&message, "source belongs to multiple targets. Select an object");
+            for (size_t k = built->custom; k < built->cfg.count; k++) {
+                const SF_Task *t = built->cfg.tasks + k;
+                if (t->policy.discovery == SF_DEP_NONE || strcmp(t->inputs[0], s))
+                    continue;
+                const char *name = sfz_target_name(front.display, k);
+                if (name) {
+                    sfz_message_append(&message, " [");
+                    sfz_message_append(&message, name);
+                    sfz_message_append(&message, "]");
+                }
+                sfz_message_append(&message, " ");
+                sfz_message_append(&message, t->output + skip);
+            }
+            ok = sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, s, message.text);
+            free(message.text);
             break;
         } else
             targets[i] = j == SIZE_MAX ? s : built->cfg.tasks[j].output;
@@ -9177,20 +9360,14 @@ static bool sfz_cli_targets(sfz_Project *built, SF_Project p, sfz_Front front, S
     r->targets = targets;
     return ok;
 }
-static SF_Report sfz_cli_build(SF_Project p, sfz_Front front, SF_Request r, sfz_Display *d,
-                               bool database) {
+static SF_Report sfz_cli_build(SF_Project p, sfz_Front front, SF_Request r, bool database) {
     sfz_Project built = {0};
     SF_Report report = {.result = SF_ERROR};
     if (sfz_cli_load(&built, p, front, &r)) {
-        d->cfg = &built.cfg;
-        d->custom = built.custom;
-        d->links = built.links;
         if (sfz_cli_targets(&built, p, front, &r) && (!database || sfz_update_db(&built, &r)))
             report = sf_build(&built.cfg, r);
-        d->cfg = NULL;
-        d->links = NULL;
     }
-    sfz_project_free(&built);
+    sfz_cli_unload(&built, front);
     return report;
 }
 static const char *sfz_variant(SF_Arena *a, const char *path, const char *suffix) {
@@ -9303,7 +9480,7 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, const SF_Native *na
     bool list = false;
     SF_Request r = {0};
     SF_Distributed pool = {0};
-    bool confirming = false, show_argv = false;
+    bool confirming = false;
     sfz_Display d = {0};
     /* Usage errors also honor --json after an invalid option, but never after --. */
     for (int i = 1; i < argc && strcmp(argv[i], "--"); i++)
@@ -9337,7 +9514,7 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, const SF_Native *na
         else if (!strcmp(s, "--list"))
             list = true;
         else if (!strcmp(s, "--show-argv"))
-            show_argv = true;
+            d.show_argv = true;
         else if (!strcmp(s, "--stats"))
             stats = true;
         else if (!strcmp(s, "--verbose") || !strcmp(s, "-v"))
@@ -9484,7 +9661,7 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, const SF_Native *na
                          : pool.workspace  ? "--workspace"
                                            : "distributed");
     bool certificate = cmd == CERTIFY_CMD || cmd == CHECK_CMD;
-    if (show_argv && cmd != PROVENANCE_CMD)
+    if (d.show_argv && cmd != PROVENANCE_CMD)
         return sfz_usage(&d, "--show-argv is only valid with provenance", commands[cmd]);
     if (certificate && argc - first != 1)
         return sfz_usage(&d, "certify and check-certificate require exactly one path after --",
@@ -9517,7 +9694,7 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, const SF_Native *na
         r.mode = SF_PLAN;
         if (cmd == PROVENANCE_CMD) {
             r.provenance = sfz_provenance_json;
-            r.provenance_user = &show_argv;
+            r.provenance_user = &d;
             if (!d.explain)
                 d.quiet = true;
         } else {
@@ -9547,7 +9724,7 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, const SF_Native *na
             return 1;
         native = &frozen;
     }
-    sfz_Front front = {.native = native};
+    sfz_Front front = {.native = native, .display = &d};
     if (native) {
         p.tests = native->tests;
         p.test_count = native->test_count;
@@ -9632,12 +9809,13 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, const SF_Native *na
         if (!status && cmd == TARGETS_CMD && d.verbose && !d.json && !d.quiet) {
             if (!native)
                 fprintf(stderr, "[sf3] %s -> %s\n", p.name, p.output);
-            for (size_t i = 0; built.links && i < built.cfg.count; i++)
-                if (built.links[i] && built.links[i]->name)
-                    fprintf(stderr, "[sf3] %s -> %s\n", built.links[i]->name,
+            for (size_t i = 0; built.owners && i < built.cfg.count; i++)
+                if (built.cfg.tasks[i].policy.discovery == SF_DEP_NONE && built.owners[i] &&
+                    built.owners[i]->name)
+                    fprintf(stderr, "[sf3] %s -> %s\n", built.owners[i]->name,
                             built.cfg.tasks[i].output);
         }
-        sfz_project_free(&built);
+        sfz_cli_unload(&built, front);
     } else {
         if (cmd == WATCH_CMD && !d.json && !d.quiet)
             fprintf(stderr, "[sf3] Watching %s every %zu ms%s\n",
@@ -9650,7 +9828,7 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, const SF_Native *na
             d.position = 0;
             d.waiting = 0;
             double start = sfz_clock_ms();
-            SF_Report report = sfz_cli_build(p, front, r, &d, database);
+            SF_Report report = sfz_cli_build(p, front, r, database);
             double elapsed = sfz_clock_ms() - start;
             status = report.result == SF_ERROR || (cmd == PROVENANCE_CMD && fflush(stdout) != 0);
             bool idle = cmd == WATCH_CMD && !status && !was_failed && report.result == SF_REUSED;

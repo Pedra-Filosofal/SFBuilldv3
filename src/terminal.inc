@@ -1,10 +1,9 @@
 /* Optional presentation layer. No command-line state escapes this call. */
-typedef struct {
-    bool json, explain, quiet, query, why, verbose, doctor;
-    size_t position, waiting, custom;
-    const SF_Config *cfg;
-    const SF_NativeTarget **links;
-} sfz_Display;
+static void sfz_print_target(const sfz_Display *d, size_t i) {
+    const char *name = sfz_target_name(d, i);
+    if (name)
+        fprintf(stderr, "[%s] ", name);
+}
 static double sfz_clock_ms(void) {
 #ifdef _WIN32
     LARGE_INTEGER stamp, rate;
@@ -28,11 +27,14 @@ static void sfz_command_line(void *user, size_t i, const char *const *argv) {
             fputs("null", stderr);
         else
             fprintf(stderr, "%zu", i);
+        sfz_json_target(stderr, d, "target", i);
         fputs(",\"argv\":", stderr);
         sfz_json_list(stderr, argv, sfz_len(argv));
         fputs("}\n", stderr);
     } else {
-        fputs("[sf3] $", stderr);
+        fputs("[sf3] ", stderr);
+        sfz_print_target(d, i);
+        fputc('$', stderr);
         for (size_t j = 0; argv[j]; j++) {
             fputc(' ', stderr);
             if (!*argv[j] || strpbrk(argv[j], " \t\r\n\""))
@@ -67,12 +69,12 @@ static const char *sfz_hint(const sfz_Display *d, const SF_Event *e) {
     return NULL;
 }
 static const char *sfz_label(const sfz_Display *d, size_t i, const char *fallback) {
-    if (!d->cfg || i >= d->cfg->count)
+    if (!d->project || i >= d->project->cfg.count)
         return fallback;
-    const SF_Task *t = d->cfg->tasks + i;
-    return i >= d->custom && t->policy.discovery != SF_DEP_NONE ? t->inputs[0]
-           : t->output                                          ? t->output
-                                                                : t->outputs[0].path;
+    const SF_Task *t = d->project->cfg.tasks + i;
+    return i >= d->project->custom && t->policy.discovery != SF_DEP_NONE ? t->inputs[0]
+           : t->output                                                   ? t->output
+                                                                         : t->outputs[0].path;
 }
 static const char *sfz_why_text(const SF_Explanation *x) {
     switch (x->reason) {
@@ -128,21 +130,27 @@ static void sfz_why_line(sfz_Display *d, const SF_Explanation *x) {
     if (d->quiet || (x->reason == SF_MATCH && !d->verbose))
         return;
     const char *label = sfz_label(d, x->task, x->path);
+    fputs("[sf3] ", stderr);
+    sfz_print_target(d, x->task);
     if (!d->verbose) {
-        fprintf(stderr, "[sf3] %s  %s", label, sfz_why_text(x));
-        if (x->reason == SF_BLOCKED)
-            fprintf(stderr, " %s", sfz_label(d, x->producer, x->path));
-        else if (x->path && strcmp(label, x->path) &&
-                 (x->coordinate == SF_COORD_INPUT || x->coordinate == SF_COORD_DISCOVERY ||
-                  x->coordinate == SF_COORD_TOOL || x->coordinate == SF_COORD_OUTPUT))
+        fprintf(stderr, "%s  %s", label, sfz_why_text(x));
+        if (x->reason == SF_BLOCKED) {
+            fputc(' ', stderr);
+            sfz_print_target(d, x->producer);
+            fputs(sfz_label(d, x->producer, x->path), stderr);
+        } else if (x->path && strcmp(label, x->path) &&
+                   (x->coordinate == SF_COORD_INPUT || x->coordinate == SF_COORD_DISCOVERY ||
+                    x->coordinate == SF_COORD_TOOL || x->coordinate == SF_COORD_OUTPUT))
             fprintf(stderr, "  %s", x->path);
         fputc('\n', stderr);
         return;
     }
-    fprintf(stderr, "[sf3] %s  %s", label, sf_reason(x->reason));
+    fprintf(stderr, "%s  %s", label, sf_reason(x->reason));
     if (x->reason == SF_BLOCKED && x->producer != SIZE_MAX) {
         const char *producer = sfz_label(d, x->producer, x->path);
-        fprintf(stderr, " <- %s", producer);
+        fputs(" <- ", stderr);
+        sfz_print_target(d, x->producer);
+        fputs(producer, stderr);
         if (x->root_path && x->root_coordinate != SF_COORD_NONE && strcmp(producer, x->root_path))
             fprintf(stderr, " [%s] %s", sf_coordinate(x->root_coordinate), x->root_path);
     } else if (x->coordinate != SF_COORD_NONE) {
@@ -174,6 +182,7 @@ static void sfz_display(void *user, const SF_Event *e) {
             fputs("null", f);
         else
             fprintf(f, "%zu", e->task);
+        sfz_json_target(f, d, "target", e->task);
         fprintf(f, ",\"total\":%zu", e->total);
         if (step)
             fprintf(f, ",\"current\":%zu", d->position);
@@ -182,7 +191,7 @@ static void sfz_display(void *user, const SF_Event *e) {
         fputs(",\"detail\":", f);
         sfz_json_string(f, e->message);
         if (e->explanation)
-            sfz_json_explanation(f, e->explanation);
+            sfz_json_explanation(f, e->explanation, d);
         if (e->diagnostic != SF_DIAG_NONE)
             fprintf(f, ",\"diagnostic\":\"%s\"", sf_diagnostic(e->diagnostic));
         if (hint) {
@@ -193,21 +202,24 @@ static void sfz_display(void *user, const SF_Event *e) {
     } else if (d->why && !warning) {
         if (e->explanation)
             sfz_why_line(d, e->explanation);
-    } else if (e->kind == SF_EV_START && !d->quiet && !d->explain && d->cfg &&
-               e->task < d->cfg->count) {
-        const SF_Task *t = d->cfg->tasks + e->task;
-        fprintf(stderr, "[sf3] [%zu/%zu] %-4s %s\n", d->position, e->total,
-                e->task < d->custom                                                      ? "TASK"
-                : d->links && d->links[e->task] && d->links[e->task]->kind == SF_ARCHIVE ? "AR"
-                : t->policy.discovery == SF_DEP_NONE                                     ? "LINK"
-                                                                                         : "CC",
-                sfz_label(d, e->task, e->path));
+    } else if (e->kind == SF_EV_START && !d->quiet && !d->explain && d->project &&
+               e->task < d->project->cfg.count) {
+        const SF_Task *t = d->project->cfg.tasks + e->task;
+        const SF_NativeTarget *owner = d->project->owners ? d->project->owners[e->task] : NULL;
+        const char *action = e->task < d->project->custom         ? "TASK"
+                             : t->policy.discovery != SF_DEP_NONE ? "CC"
+                             : owner && owner->kind == SF_ARCHIVE ? "AR"
+                                                                  : "LINK";
+        fprintf(stderr, "[sf3] [%zu/%zu] %-4s ", d->position, e->total, action);
+        sfz_print_target(d, e->task);
+        fprintf(stderr, "%s\n", sfz_label(d, e->task, e->path));
     } else if (warning ||
                (!d->quiet && (d->explain || e->kind == SF_EV_START || e->kind == SF_EV_PLAN ||
                               e->kind == SF_EV_RESTORE || e->kind == SF_EV_REMOVE))) {
         fputs("[sf3] ", stderr);
         if (step)
             fprintf(stderr, "[%zu/%zu] ", d->position, e->total);
+        sfz_print_target(d, e->task);
         fputs(name, stderr);
         if (e->diagnostic != SF_DIAG_NONE)
             fprintf(stderr, " [%s]", sf_diagnostic(e->diagnostic));
@@ -221,9 +233,12 @@ static void sfz_display(void *user, const SF_Event *e) {
             const SF_Explanation *x = e->explanation;
             if (x->coordinate != SF_COORD_NONE)
                 fprintf(stderr, " [%s] %s", sf_coordinate(x->coordinate), x->path);
-            if (x->root_task != x->task)
-                fprintf(stderr, " <- task %zu [%s] %s", x->root_task,
-                        sf_coordinate(x->root_coordinate), x->root_path);
+            if (x->root_task != x->task) {
+                fputs(" <- ", stderr);
+                sfz_print_target(d, x->root_task);
+                fprintf(stderr, "task %zu [%s] %s", x->root_task, sf_coordinate(x->root_coordinate),
+                        x->root_path);
+            }
         }
         if (e->code && e->kind == SF_EV_FINISH)
             fprintf(stderr, " exit=%d", e->code);

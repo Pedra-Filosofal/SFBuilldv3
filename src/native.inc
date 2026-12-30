@@ -5,7 +5,7 @@ typedef struct {
     char *cc;
     bool *unbounded;
     size_t custom;
-    const SF_NativeTarget **links; /* CLI metadata for link and archive tasks */
+    const SF_NativeTarget **owners; /* CLI target for each native task */
 } sfz_Project;
 static void sfz_project_free(sfz_Project *p) {
     sf_paths_free(&p->sources);
@@ -168,9 +168,17 @@ static SF_Task sfz_compile_unit(SF_Arena *a, const SF_NativeTarget *t, const SF_
     else
         sf_cmd_append(&args, "-c", u->source, "-o", "{out}");
     sf_cmd_extend(&args, sfz_dependency_flags(driver));
+    /* GNU -MT names a depfile rule, even when the project produces "sf". */
+    size_t *literal = NULL;
+    if (!cl) {
+        literal = SF_ARRAY(a, size_t, 2);
+        literal[0] = args.count - 1;
+        literal[1] = SIZE_MAX;
+    }
     return (SF_Task){.output = u->object,
                      .inputs = inputs.argv,
                      .argv = args.argv,
+                     .literal_args = literal,
                      .policy = {.discovery = driver == SF_DRIVER_MSVC ? SF_DEP_MSVC : SF_DEP_GNU,
                                 .toolchain = t->toolchain,
                                 .execution = t->execution}};
@@ -183,6 +191,7 @@ static SF_Task sfz_link_target(SF_Arena *a, const SF_NativeTarget *t, const char
         sf_cmd_append(&inputs, t->links[i]->output);
     sf_cmd_extend(&inputs, t->libraries);
     bool archive = t->kind == SF_ARCHIVE;
+    static const size_t ar_mode[] = {1, SIZE_MAX}; /* rcs or rcsD */
     const SF_Toolchain *tools = &t->toolchain;
     const char *ar = t->archiver ? t->archiver : tools->archiver;
     const char *ld = t->linker ? t->linker : tools->linker;
@@ -208,6 +217,7 @@ static SF_Task sfz_link_target(SF_Arena *a, const SF_NativeTarget *t, const char
     return (SF_Task){.output = t->output,
                      .inputs = inputs.argv,
                      .argv = cmd.argv,
+                     .literal_args = archive && tools->driver == SF_DRIVER_GNU ? ar_mode : NULL,
                      .policy = {.publication = t->kind == SF_EXECUTABLE ? SF_PROGRAM : SF_FILE,
                                 .toolchain = t->toolchain,
                                 .execution = t->execution}};

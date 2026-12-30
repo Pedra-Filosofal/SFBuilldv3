@@ -110,11 +110,25 @@ def check(work, cc):
     (work / "src/main.c").write_text("int main(void) { return 7; }\n")
     assert "1 skipped" in run("test", code=7).stderr
     assert "2 failed" in run("test", "-k", code=7).stderr
+    stamp = header.stat().st_mtime_ns
     header.write_bytes(header.read_bytes() + b"\n")
+    os.utime(header, ns=(stamp, stamp))
     assert "RECIPE build.c" in run("build").stderr
+    assert "RECIPE" not in run("build").stderr
     print("CLI: starter, doctor, targets, tests, IDE database and driver refresh OK")
 
     compile_driver(ROOT / "tests/builder_cli.c")
+    for profile in ([], ["--profile=debug"]):
+        error = run("undeclared", *profile, code=1).stderr
+        assert "argv[2]" in error and "piece.txt" in error and "inputs" in error, error
+    assert not (work / "primary.txt").exists() and not (work / "graph.debug.out").exists()
+    (work / "piece.txt").write_text("stale")
+    run("declared", "--profile=debug")
+    assert (work / "graph.debug.out/result.txt").read_text() == "C"
+    assert (work / "piece.txt").read_text() == "stale"
+    (work / "piece.txt").unlink()
+    run("declared")
+    assert (work / "result.txt").read_text() == "C"
     for directory in ("lib/base", "include", "demo"):
         (work / directory).mkdir(parents=True)
     (work / "lib/base/base.c").write_text("int base(void) {return 21;}\n")
@@ -125,16 +139,36 @@ def check(work, cc):
     (work / "other.c").write_text(
         '#include <string.h>\nint main(int n, char **v){return n!=2 || strcmp(v[1],"one argument");}\n')
     assert run("test", "--list").stdout.splitlines() == ["sum", "args"]
-    assert "demo -> bin/demo" in run("targets", "-v").stderr
+    assert run("targets", "-v").stderr.count("demo -> bin/demo") == 1
     assert "Archiver" in run("doctor").stdout
     run("run", code=2)
     run("run", "base", code=2)
-    assert "multiple targets" in run("lib/branch.c", code=1).stderr
+    ambiguous = run("lib/branch.c", code=1).stderr
+    assert all(s in ambiguous for s in ("multiple targets", "[first]", "[second]")), ambiguous
     assert "PASS args" in run("test", "args").stderr
     assert not (work / "bin" / ("demo" + suffix)).exists()
     run("run", "other", "--", "one argument")
-    run("run", "demo", "--jobs=3")
+    progress = run("run", "demo", "--jobs=3").stderr
+    for target in ("first", "second"):
+        assert f"CC   [{target}] lib/branch.c" in progress, progress
+        assert f"AR   [{target}]" in progress, progress
+    assert "LINK [demo]" in progress, progress
+    verbose = run("why", "demo", "-v").stderr
+    assert "[first] lib/branch.c" in verbose and "[second] lib/branch.c" in verbose, verbose
     assert "8 reused, 0 executed" in run("demo").stderr
+    history = list(map(json.loads, run("provenance", "demo").stdout.splitlines()))
+    assert {row["target"] for row in history} == {"base", "first", "second", "demo"}
+    assert all("argv" not in row for row in history)
+    (work / "include/base.h").write_text("int base(void); /* updated */\n")
+    why = run("why", "demo").stderr
+    for target in ("first", "second"):
+        assert f"[{target}] lib/branch.c  Header changed" in why, why
+        assert f"Waiting for [{target}] lib/branch.c" in why, why
+    events = [json.loads(line) for line in run("why", "demo", "--json").stderr.splitlines()]
+    assert {e["target"] for e in events if e.get("cause_path") == "include/base.h"} >= {
+        "first", "second"}
+    assert any(e.get("target") == "demo" and e.get("root_target") in ("first", "second")
+               and e.get("producer_target") in ("first", "second") for e in events), events
     assert "2 passed" in run("test").stderr
     assert len(json.loads(run("compdb").stdout)) == 5
     assert "PASS sum" in run("test", "sum", "--profile=release").stderr

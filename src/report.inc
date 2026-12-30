@@ -1,5 +1,24 @@
 /* Query output uses JSON Lines. Do not print the environment or, without
    explicit opt-in, command arguments that might carry build secrets. */
+typedef struct {
+    bool json, explain, quiet, query, why, verbose, doctor, show_argv;
+    size_t position, waiting;
+    const sfz_Project *project;
+} sfz_Display;
+static const char *sfz_target_name(const sfz_Display *d, size_t i) {
+    const sfz_Project *p = d->project;
+    if (!p || i >= p->cfg.count || !p->owners || !p->owners[i])
+        return NULL;
+    const SF_NativeTarget *t = p->owners[i];
+    return t->name ? t->name : t->output;
+}
+static void sfz_json_target(FILE *f, const sfz_Display *d, const char *key, size_t i) {
+    const char *name = sfz_target_name(d, i);
+    if (name) {
+        fprintf(f, ",\"%s\":", key);
+        sfz_json_string(f, name);
+    }
+}
 static const char *sfz_bool(bool value) {
     return value ? "true" : "false";
 }
@@ -21,7 +40,9 @@ static void sfz_json_list(FILE *f, const char *const *v, size_t n) {
     }
     fputc(']', f);
 }
-static void sfz_json_explanation(FILE *f, const SF_Explanation *d) {
+static void sfz_json_explanation(FILE *f, const SF_Explanation *d, const sfz_Display *display) {
+    sfz_json_target(f, display, "producer_target", d->producer);
+    sfz_json_target(f, display, "root_target", d->root_task);
     static const char *const projection[] = {"default", "content", "stamp", "exists"};
     fprintf(f, ",\"coordinate\":\"%s\",\"cause_path\":", sf_coordinate(d->coordinate));
     sfz_json_string(f, d->path);
@@ -60,7 +81,9 @@ static bool sfz_provenance_json(void *user, const SF_Provenance *p) {
            sfz_bool(p->predicted_current), sfz_truth_json(p->action_equal),
            sfz_truth_json(p->result_equal));
     sfz_json_string(stdout, sf_reason(p->explanation->reason));
-    sfz_json_explanation(stdout, p->explanation);
+    const sfz_Display *display = user;
+    sfz_json_target(stdout, display, "target", p->task);
+    sfz_json_explanation(stdout, p->explanation, display);
     fputs(",\"historical_action\":", stdout);
     sfz_json_digest(stdout, old ? &old->action : NULL);
     fputs(",\"historical_result\":", stdout);
@@ -83,7 +106,7 @@ static bool sfz_provenance_json(void *user, const SF_Provenance *p) {
     sfz_json_digest(stdout, &p->tool_digest);
     fputs(",\"argv_digest\":", stdout);
     sfz_json_digest(stdout, &p->argv_digest);
-    if (*(const bool *)user) {
+    if (display->show_argv) {
         fputs(",\"argv\":", stdout);
         sfz_json_list(stdout, t->argv, sfz_len(t->argv));
     }

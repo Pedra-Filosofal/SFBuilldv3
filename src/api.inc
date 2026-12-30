@@ -13,6 +13,7 @@
 #define SF_BUILD_VERSION "3.0.0-alpha.6"
 /* Block-scoped C compound literal. Keep its enclosing block alive for the call. */
 #define SF_ARGS(...) ((const char *const[]){__VA_ARGS__, NULL})
+#define SF_LITERAL_ARGS(...) ((const size_t[]){__VA_ARGS__, SIZE_MAX})
 /* Zero-initialize, never copy a live owner. Addresses remain stable until
    rewind or sf_arena_free. Zero-size requests return NULL.
    As elsewhere in this library, exhaustion or size overflow is fatal. */
@@ -172,6 +173,10 @@ typedef struct {
     size_t output_count;
     const SF_Projection *projections; /* one per input, or NULL for all DEFAULT */
     size_t projection_count;
+    /* Exact argv matches to other tasks' products require inputs. For data
+       collisions only, list increasing zero-based indices ending in SIZE_MAX.
+       Reserved output and discovery placeholders cannot be marked literal. */
+    const size_t *literal_args;
 } SF_Task;
 typedef struct {
     const char *state; /* private state directory, disjoint from all products and inputs */

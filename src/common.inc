@@ -54,6 +54,19 @@ static bool sfz_error(const SF_Request *r, SF_Diagnostic diagnostic, size_t i, c
     }
     return false;
 }
+/* Variable-length diagnostics for graph paths and ambiguous selections. */
+typedef struct {
+    char *text;
+    size_t len, cap;
+} sfz_Message;
+static void sfz_message_append(sfz_Message *m, const char *s) {
+    size_t n = strlen(s);
+    if (n >= SIZE_MAX - m->len)
+        sf_priv_oom();
+    m->text = sf_priv_reserve(m->text, &m->cap, m->len + n + 1, 1, 128);
+    memcpy(m->text + m->len, s, n + 1);
+    m->len += n;
+}
 /* The observer borrows the diagnostic only for the duration of the callback. */
 static bool sfz_declaration(const SF_Request *r, size_t task, const char *path, const char *fmt,
                             ...) {

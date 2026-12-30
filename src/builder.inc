@@ -109,8 +109,8 @@ void sf_target_link_flags(SF_Target *t, const char *const *flags) {
 void sf_link(SF_Target *t, SF_Target *lib) {
     if (!t)
         return;
-    if (!lib || lib == t || lib->owner != t->owner || lib->kind == SF_EXECUTABLE) {
-        t->owner->error = "sf_link requires another library in the same builder";
+    if (!lib || lib->owner != t->owner || lib->kind == SF_EXECUTABLE) {
+        t->owner->error = "sf_link requires a library in the same builder";
         return;
     }
     sfz_LinkNode *edge = SF_ARRAY(&t->owner->storage, sfz_LinkNode, 1);
@@ -187,8 +187,22 @@ static bool sfz_builder_links(const SF_Builder *b, SF_NativeTarget *out, SF_Aren
         for (sfz_LinkNode *e = queue[i]->links; e; e = e->next)
             if (!--degree[e->lib->index])
                 queue[tail++] = e->lib;
-    if (tail != b->count)
-        return sfz_error(r, SF_DIAG_ORDER, SIZE_MAX, NULL, "library dependency cycle");
+    if (tail != b->count) {
+        if (!r->observer.emit)
+            return false;
+        sfz_CycleNode *nodes = SF_ARRAY(a, sfz_CycleNode, b->count);
+        size_t start = SIZE_MAX;
+        for (SF_Target *t = b->first; t; t = t->next) {
+            if (!degree[t->index])
+                continue;
+            if (start == SIZE_MAX)
+                start = t->index;
+            nodes[t->index].name = t->name;
+            for (sfz_LinkNode *e = t->links; e; e = e->next)
+                nodes[e->lib->index].prev = t->index;
+        }
+        return sfz_cycle(r, "library dependency cycle: ", nodes, b->count, start, true);
+    }
     for (SF_Target *t = b->first; t; t = t->next) {
         if (t->kind == SF_ARCHIVE || !t->links)
             continue;

@@ -14,7 +14,34 @@ static SF_Target *branch(SF_Builder *b, const char *name, SF_Target *base) {
     return t;
 }
 
+/* The second product is a path in argv[2] and just text in argv[3]. */
+static int products(int argc, char **argv, bool declared) {
+    SF_Task tasks[] = {{.output = "result.txt",
+                        .inputs = declared ? SF_ARGS("piece.txt") : NULL,
+                        .argv = SF_ARGS(argv[0], "consume", "piece.txt", "piece.txt", "{out}"),
+                        .literal_args = SF_LITERAL_ARGS(3)},
+                       {.outputs = (SF_Output[]){{"primary.txt", SF_FILE}, {"piece.txt", SF_FILE}},
+                        .output_count = 2,
+                        .argv = SF_ARGS(argv[0], "produce", "{out:0}", "{out:1}")}};
+    SF_Native graph = {.state = "graph", .tasks = tasks, .task_count = 2};
+    argv[1] = argv[0];
+    return sf_native_main(argc - 1, argv + 1, &graph);
+}
+static int write_value(const char *path, int value) {
+    FILE *f = fopen(path, "wb");
+    return !f || fputc(value, f) == EOF || fclose(f);
+}
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "produce"))
+        return write_value(argv[2], 'A') || write_value(argv[3], 'B');
+    if (argc == 5 && !strcmp(argv[1], "consume")) {
+        FILE *f = fopen(argv[2], "rb");
+        if (!f || fgetc(f) != 'B' || fclose(f) || strcmp(argv[3], "piece.txt"))
+            return 1;
+        return write_value(argv[4], 'C');
+    }
+    if (argc > 1 && (!strcmp(argv[1], "declared") || !strcmp(argv[1], "undeclared")))
+        return products(argc, argv, !strcmp(argv[1], "declared"));
     SF_Builder b = {0};
 #if defined(_MSC_VER) && defined(__clang__)
     b.toolchain.driver = SF_DRIVER_CLANG_CL;

@@ -62,9 +62,11 @@ Para descobrir o que mudou, rode `./build why editor`. Por exemplo, depois de ed
 
 `why -v` mostra os nomes técnicos e as tarefas reutilizáveis. A opção `--json` conserva as coordenadas e os digests disponíveis para automação.
 
+Em `SF_Native` e `SF_Builder`, o progresso e o `why` mostram o alvo entre colchetes. Assim, `CC   [cliente] src/io.c` e `CC   [servidor] src/io.c` identificam compilações distintas. Na ausência de nome, a CLI usa a saída do alvo. Se o caminho da fonte for ambíguo, a mensagem lista os objetos que você pode selecionar. Os eventos JSON e `provenance` mantêm o índice `task` e acrescentam `target` quando a tarefa pertence a um alvo. As explicações também trazem `producer_target` e `root_target` quando disponíveis.
+
 Compile a receita uma vez e execute-a na própria pasta, em um projeto confiável. Definir `.recipe.source` permite à CLI recompilar e reiniciar o executável com os mesmos argumentos antes do comando, inclusive para consultas e entre rodadas de `watch`. Ajuda, `init`, `doctor` e `recover` continuam acessíveis sem essa etapa. Sem `.recipe.source`, a atualização é manual. A API `sf_project` ignora as opções da CLI.
 
-- A CLI compara as datas de modificação da fonte e dos caminhos em `.recipe.inputs` com a do executável. Declare todos os headers relevantes. Após restaurar arquivos com datas antigas ou trocar de compilador, recompile manualmente.
+- Declare todos os headers relevantes em `.recipe.inputs`. A CLI recompila quando a modificação (`mtime`) ou a alteração de metadados (`ctime`, `ChangeTime` no Windows) da fonte ou de uma entrada é posterior à modificação do executável. Isso detecta edições com `mtime` restaurado quando o sistema registra a alteração. Uma mudança de permissões também pode provocar recompilação. Recompile manualmente se nenhum dos horários avançar ou se trocar de compilador.
 - A receita usa C11. Configure `.recipe.compiler`, `.recipe.driver` e `.recipe.flags` separadamente das opções do programa. O padrão usa a família GNU e a resolução de `CC`. Para CL, escolha `SF_DRIVER_MSVC` ou `SF_DRIVER_CLANG_CL` e configure o ambiente do SDK.
 - A compilação usa um temporário sob o lock `.sf-v3/recipe.lock`. Se falhar, a CLI devolve erro e preserva o executável anterior. Em POSIX a troca usa `rename`. No Windows a CLI move primeiro o executável antigo para `.sf-v3/recipe-backup/` e tenta restaurá-lo se a segunda operação falhar. Após uma interrupção entre essas operações, recupere a cópia ou recompile manualmente.
 
@@ -146,6 +148,19 @@ cat out/result
 
 Cada `SF_Task` declara as entradas e um vetor de argumentos terminado por NULL. Para uma saída, use `.output`, `.policy.publication` e o argumento inteiro `{out}`. Uma árvore exclusiva `SF_TREE` agrupa arquivos consumidos como uma unidade. Para `SF_DEP_GNU`, inclua também `{dep}` e gere um depfile de regra única com alvo `sf`. A receita é código confiável. O comando só pode escrever nos caminhos temporários fornecidos, deve encerrar todas as escritas ao sair e gerar o mesmo resultado independentemente do nome temporário.
 
+Se um argumento inteiro de `argv` coincide com um produto de outra tarefa, inclua esse caminho em `inputs`. O motor valida a referência antes da execução em todos os perfis, inclusive para produtos secundários. A ordem das declarações é livre. Caminhos embutidos em flags ou scripts continuam sob responsabilidade da receita.
+
+Se o mesmo texto aparecer como caminho e como dado literal, marque apenas a posição literal. Os índices começam em zero, seguem em ordem crescente e excluem os placeholders. Neste exemplo, o perfil ajusta o caminho em `argv[1]` e mantém o texto de `argv[3]`.
+
+```c
+SF_Task copiar = {
+    .output = "result.txt",
+    .inputs = SF_ARGS("piece.txt"),
+    .argv = SF_ARGS("copiar", "piece.txt", "--label", "piece.txt", "{out}"),
+    .literal_args = SF_LITERAL_ARGS(3)
+};
+```
+
 ## Múltiplas saídas
 
 Um gerador pode produzir um arquivo C e um header na mesma execução. Neste exemplo, `./gerador` recebe o arquivo de entrada e os dois destinos temporários.
@@ -167,6 +182,8 @@ SF_Task gerar = {
 ```
 
 Use `.outputs` e `.output_count` juntos, deixe `.output` nulo e mantenha `.policy.publication` em zero. Cada `SF_Output` escolhe `SF_FILE`, `SF_PROGRAM` ou `SF_TREE`. A numeração começa em zero. `{out}` equivale a `{out:0}`. Cada posição deve aparecer uma única vez, como argumento completo. O grafo recusa nomes duplicados, produtos aninhados e ciclos, inclusive por uma saída secundária.
+
+Em caso de ciclo, o diagnóstico mostra uma cadeia fechada, por exemplo `core -> io -> core`. Cada seta aponta para uma dependência. O builder usa os nomes das bibliotecas e o grafo de tarefas usa a saída principal de cada tarefa.
 
 - Selecionar `gen/answer.h` em `SF_Request.targets` solicita a tarefa inteira. O relatório contabiliza tarefas. `SF_GRAPH` emite um evento de produto para cada caminho.
 - A lista ordenada de saídas e seus tipos fazem parte da identidade da ação. Cada caminho tem sua própria evidência de conteúdo. Se apenas o header mudar, um consumidor exclusivo do arquivo C pode ser reutilizado.

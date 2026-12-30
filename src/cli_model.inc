@@ -2,6 +2,7 @@
    All commands lower the same view, including queries and certificates. */
 typedef struct {
     const SF_Native *native;
+    sfz_Display *display;
     const char *prefix;
 } sfz_Front;
 static const char **sfz_flags(SF_Arena *a, const char *const *base, const char *const *extra) {
@@ -100,26 +101,30 @@ static const char *const *sfz_rebase_list(SF_Arena *a, const char *const *items,
     if (!items)
         return NULL;
     const char **list = sfz_vector(a, sfz_len(items));
+    const SF_Task *t = cfg ? cfg->tasks + task : NULL;
+    const size_t *literal = t ? t->literal_args : NULL;
     for (size_t i = 0; items[i]; i++) {
-        size_t j = sfz_lookup(&g->producer, items[i]);
-        if (j != SIZE_MAX && cfg &&
-            !sfz_declared(&(SF_Context){.cfg = cfg, .graph = g}, task, items[i]))
-            j = SIZE_MAX;
+        size_t j =
+            t ? sfz_arg_product(g, task, t, i, &literal) : sfz_lookup(&g->producer, items[i]);
         list[i] = j == SIZE_MAX ? items[i] : paths[j];
     }
     return list;
 }
 static bool sfz_cli_load(sfz_Project *built, SF_Project p, sfz_Front front, const SF_Request *r) {
+    front.display->project = built;
     if (!front.native)
         return sfz_project_init(built, p, r);
     if (!sfz_native_init(built, front.native, r))
         return false;
     if (front.native->count) {
-        built->links = SF_ARRAY(&built->storage, const SF_NativeTarget *, built->cfg.count);
+        built->owners = SF_ARRAY(&built->storage, const SF_NativeTarget *, built->cfg.count);
         size_t k = 0;
-        for (size_t i = built->custom; i < built->cfg.count; i++)
+        /* Each target emits its compile tasks followed by one link or archive. */
+        for (size_t i = built->custom; i < built->cfg.count; i++) {
+            built->owners[i] = front.native->targets + k;
             if (built->cfg.tasks[i].policy.discovery == SF_DEP_NONE)
-                built->links[i] = front.native->targets + k++;
+                k++;
+        }
     }
     if (!front.prefix && !built->custom)
         return true;
@@ -155,6 +160,10 @@ static bool sfz_cli_load(sfz_Project *built, SF_Project p, sfz_Front front, cons
     }
     sfz_graph_free(&g);
     return ok;
+}
+static void sfz_cli_unload(sfz_Project *built, sfz_Front front) {
+    front.display->project = NULL;
+    sfz_project_free(built);
 }
 static const char *sfz_cli_path(SF_Arena *a, sfz_Front front, const char *path) {
     return front.prefix ? sf_arena_join(a, front.prefix, path) : path;

@@ -6,7 +6,7 @@ typedef struct {
 } sfz_Product;
 typedef struct {
     sfz_Map producer;  /* name -> product slot, not task index */
-    sfz_Map *declared; /* larger explicit input sets for depfile membership */
+    sfz_Map *declared; /* larger explicit input sets for argv and depfile membership */
     size_t task_count;
     sfz_Product *out;
     size_t *first, products, wanted_products;
@@ -99,6 +99,19 @@ static size_t sfz_prefix(const SF_Task *t, const char *arg) {
         return 5;
     return !strcmp(arg, "/clang:{dep}") ? 7 : 0;
 }
+/* Shared by declaration and profile rebasing. Only entire arguments count. */
+static size_t sfz_arg_product(const sfz_Graph *g, size_t task, const SF_Task *t, size_t j,
+                              const size_t **literal) {
+    const char *arg = t->argv[j];
+    if (j && (sfz_prefix(t, arg) || sfz_out_index(arg) != SIZE_MAX || !strcmp(arg, "{dep}")))
+        return SIZE_MAX;
+    if (*literal && **literal == j) {
+        (*literal)++;
+        return SIZE_MAX;
+    }
+    size_t slot = sfz_lookup(&g->producer, arg);
+    return slot != SIZE_MAX && g->out[slot].owner != task ? slot : SIZE_MAX;
+}
 static bool sfz_placeholders(const SF_Task *t, size_t count, bool *seen, const SF_Request *r,
                              size_t i, const char *path) {
     size_t dep = 0;
@@ -186,6 +199,38 @@ static bool sfz_recipe(const SF_Task *t, size_t count, const SF_Request *r, size
         free(seen);
     return ok;
 }
+/* After Kahn's pass every remaining node has a remaining predecessor.
+   Follow one per node to discard any tail. The builder sorts consumers
+   first, so reverse its witness to always print "depends on" arrows. */
+typedef struct {
+    const char *name;
+    size_t prev, next;
+} sfz_CycleNode;
+static bool sfz_cycle(const SF_Request *r, const char *prefix, sfz_CycleNode *nodes, size_t n,
+                      size_t start, bool reverse) {
+    for (size_t k = 0; k < n; k++)
+        start = nodes[start].prev;
+    size_t first = start, i = start;
+    do {
+        if (i < first)
+            first = i;
+        size_t prev = nodes[i].prev;
+        nodes[prev].next = i;
+        i = prev;
+    } while (i != start);
+    sfz_Message message = {0};
+    sfz_message_append(&message, prefix);
+    i = first;
+    do {
+        sfz_message_append(&message, nodes[i].name);
+        sfz_message_append(&message, " -> ");
+        i = reverse ? nodes[i].next : nodes[i].prev;
+    } while (i != first);
+    sfz_message_append(&message, nodes[first].name);
+    sfz_error(r, SF_DIAG_ORDER, SIZE_MAX, NULL, message.text);
+    free(message.text);
+    return false;
+}
 static bool sfz_declare(const SF_Config *c, const SF_Request *r, sfz_Graph *g) {
     size_t n = c->count;
     if (!n || n > SFZ_MAX)
@@ -256,7 +301,7 @@ static bool sfz_declare(const SF_Config *c, const SF_Request *r, sfz_Graph *g) {
     size_t ne = 0;
     for (size_t i = 0; i < n; i++) {
         const SF_Task *t = c->tasks + i;
-        bool index = t->policy.discovery != SF_DEP_NONE && sfz_len(t->inputs) > SFZ_INDEX_THRESHOLD;
+        bool index = sfz_len(t->inputs) > SFZ_INDEX_THRESHOLD;
         if (index && !g->declared)
             g->declared = sf_priv_zero(n, sizeof *g->declared);
         for (size_t j = 0; t->inputs && t->inputs[j]; j++) {
@@ -282,6 +327,23 @@ static bool sfz_declare(const SF_Config *c, const SF_Request *r, sfz_Graph *g) {
                 ne++;
             }
         }
+        const size_t *literal = t->literal_args;
+        const char *path = g->out[g->first[i]].path;
+        for (size_t j = 0; t->argv[j]; j++) {
+            size_t slot = sfz_arg_product(g, i, t, j, &literal);
+            if (slot != SIZE_MAX &&
+                !sfz_declared(&(SF_Context){.cfg = c, .graph = g}, i, t->argv[j]))
+                return sfz_declaration(
+                    r, i, path,
+                    "argv[%zu] references product '%.120s' of task %zu. Add it to inputs "
+                    "or mark a literal with .literal_args = SF_LITERAL_ARGS(%zu)",
+                    j, t->argv[j], g->out[slot].owner, j);
+        }
+        if (literal && *literal != SIZE_MAX)
+            return sfz_declaration(
+                r, i, path,
+                "invalid literal_args index %zu. Use increasing argv indices and skip placeholders",
+                *literal);
     }
     for (size_t i = 1; i <= n; i++)
         g->offset[i] += g->offset[i - 1];
@@ -307,9 +369,24 @@ static bool sfz_declare(const SF_Config *c, const SF_Request *r, sfz_Graph *g) {
             if (!--work[g->edges[k]])
                 g->order[tail++] = g->edges[k];
     }
+    if (tail != n && r->observer.emit) {
+        sfz_CycleNode *nodes = sf_priv_zero(n, sizeof *nodes);
+        size_t start = SIZE_MAX;
+        for (size_t i = 0; i < n; i++) {
+            if (!work[i])
+                continue;
+            if (start == SIZE_MAX)
+                start = i;
+            nodes[i].name = g->out[g->first[i]].path;
+            for (size_t k = g->offset[i]; k < g->offset[i + 1]; k++)
+                nodes[g->edges[k]].prev = i;
+        }
+        sfz_cycle(r, "dependency cycle: ", nodes, n, start, false);
+        free(nodes);
+    }
     free(work);
     if (tail != n)
-        return sfz_error(r, SF_DIAG_ORDER, SIZE_MAX, NULL, "dependency cycle");
+        return false;
     bool all = !r->targets || !r->targets[0];
     for (size_t j = 0; r->targets && r->targets[j]; j++) {
         size_t i = sfz_owner(g, r->targets[j]);

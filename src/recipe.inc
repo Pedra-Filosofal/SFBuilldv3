@@ -10,6 +10,9 @@ static int sfz_child(char **args, const SF_Request *r) {
     sfz_error(r, SF_DIAG_PROCESS, SIZE_MAX, args[0], "cannot start or wait for command");
     return 1;
 }
+static bool sfz_later(struct timespec a, struct timespec b) {
+    return a.tv_sec > b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec > b.tv_nsec);
+}
 static SF_Result sfz_recipe_state(const SF_Recipe *recipe, const sf_priv_Stat *image,
                                   SF_Digest *identity, const SF_Request *r) {
     sf_priv_Hash hash = sf_priv_hash_init();
@@ -24,9 +27,8 @@ static SF_Result sfz_recipe_state(const SF_Recipe *recipe, const sf_priv_Stat *i
             return SF_ERROR;
         }
         sfz_stat_hash(&hash, &st);
-        struct timespec t = sf_priv_mtime(&st);
-        if (t.tv_sec > compiled.tv_sec ||
-            (t.tv_sec == compiled.tv_sec && t.tv_nsec > compiled.tv_nsec))
+        /* Copying or restoring a file can preserve its old modification time. */
+        if (sfz_later(sf_priv_mtime(&st), compiled) || sfz_later(sf_priv_ctime(&st), compiled))
             dirty = true;
         path = recipe->inputs ? recipe->inputs[i] : NULL;
     }

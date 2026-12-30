@@ -79,7 +79,8 @@ static int sfz_doctor(SF_Project p, sfz_Front front, const SF_Request *r) {
             const SF_Task *t = cfg->tasks + i;
             bool compile = i >= built.custom && t->policy.discovery != SF_DEP_NONE;
             sources += compile;
-            bool archive = built.links && built.links[i] && built.links[i]->kind == SF_ARCHIVE;
+            bool archive =
+                !compile && built.owners && built.owners[i] && built.owners[i]->kind == SF_ARCHIVE;
             const char *label = i < built.custom ? "Task tool"
                                 : compile        ? "Compiler"
                                 : archive        ? "Archiver"
@@ -90,7 +91,7 @@ static int sfz_doctor(SF_Project p, sfz_Front front, const SF_Request *r) {
             } else if (!front.native && !compile)
                 puts("Linker       uses compiler");
             if (i >= built.custom && !compile) {
-                const char *name = built.links ? built.links[i]->name : NULL;
+                const char *name = built.owners ? built.owners[i]->name : NULL;
                 printf("Output       %s%s%s\n", name ? name : "", name ? " -> " : "", t->output);
             }
         }
@@ -111,7 +112,7 @@ static int sfz_doctor(SF_Project p, sfz_Front front, const SF_Request *r) {
         if (!sfz_fenced(guard))
             ok = sfz_error(r, SF_DIAG_REMOTE, SIZE_MAX, guard, "unconfirmed remote work");
     }
-    sfz_project_free(&built);
+    sfz_cli_unload(&built, front);
     return !ok || ferror(stdout);
 }
 static int sfz_test_cli(const SF_Project *p, const SF_Request *r, sfz_Display *d) {
@@ -322,7 +323,7 @@ static int sfz_certificate_cli(SF_Project p, sfz_Front front, SF_Request r, bool
         sfz_error(&r, SF_DIAG_CERTIFICATE, SIZE_MAX, path, "invalid or missing certificate");
 done:
     sf_certificate_free(cert);
-    sfz_project_free(&built);
+    sfz_cli_unload(&built, front);
     const char *status = result == SF_PENDING ? "pending"
                          : result == SF_ERROR ? "error"
                          : issue              ? "issued"

@@ -143,9 +143,23 @@ static bool sfz_cli_targets(sfz_Project *built, SF_Project p, sfz_Front front, S
         else if (sfz_lookup(&products, s) != SIZE_MAX)
             targets[i] = sfz_cli_path(a, front, s);
         else if (j == SIZE_MAX - 1) {
-            ok = sfz_error(
-                r, SF_DIAG_DECLARATION, SIZE_MAX, s,
-                "source belongs to multiple targets, select an object from 'build targets'");
+            sfz_Message message = {0};
+            sfz_message_append(&message, "source belongs to multiple targets. Select an object");
+            for (size_t k = built->custom; k < built->cfg.count; k++) {
+                const SF_Task *t = built->cfg.tasks + k;
+                if (t->policy.discovery == SF_DEP_NONE || strcmp(t->inputs[0], s))
+                    continue;
+                const char *name = sfz_target_name(front.display, k);
+                if (name) {
+                    sfz_message_append(&message, " [");
+                    sfz_message_append(&message, name);
+                    sfz_message_append(&message, "]");
+                }
+                sfz_message_append(&message, " ");
+                sfz_message_append(&message, t->output + skip);
+            }
+            ok = sfz_error(r, SF_DIAG_DECLARATION, SIZE_MAX, s, message.text);
+            free(message.text);
             break;
         } else
             targets[i] = j == SIZE_MAX ? s : built->cfg.tasks[j].output;
@@ -156,20 +170,14 @@ static bool sfz_cli_targets(sfz_Project *built, SF_Project p, sfz_Front front, S
     r->targets = targets;
     return ok;
 }
-static SF_Report sfz_cli_build(SF_Project p, sfz_Front front, SF_Request r, sfz_Display *d,
-                               bool database) {
+static SF_Report sfz_cli_build(SF_Project p, sfz_Front front, SF_Request r, bool database) {
     sfz_Project built = {0};
     SF_Report report = {.result = SF_ERROR};
     if (sfz_cli_load(&built, p, front, &r)) {
-        d->cfg = &built.cfg;
-        d->custom = built.custom;
-        d->links = built.links;
         if (sfz_cli_targets(&built, p, front, &r) && (!database || sfz_update_db(&built, &r)))
             report = sf_build(&built.cfg, r);
-        d->cfg = NULL;
-        d->links = NULL;
     }
-    sfz_project_free(&built);
+    sfz_cli_unload(&built, front);
     return report;
 }
 static const char *sfz_variant(SF_Arena *a, const char *path, const char *suffix) {
@@ -282,7 +290,7 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, const SF_Native *na
     bool list = false;
     SF_Request r = {0};
     SF_Distributed pool = {0};
-    bool confirming = false, show_argv = false;
+    bool confirming = false;
     sfz_Display d = {0};
     /* Usage errors also honor --json after an invalid option, but never after --. */
     for (int i = 1; i < argc && strcmp(argv[i], "--"); i++)
@@ -316,7 +324,7 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, const SF_Native *na
         else if (!strcmp(s, "--list"))
             list = true;
         else if (!strcmp(s, "--show-argv"))
-            show_argv = true;
+            d.show_argv = true;
         else if (!strcmp(s, "--stats"))
             stats = true;
         else if (!strcmp(s, "--verbose") || !strcmp(s, "-v"))
@@ -463,7 +471,7 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, const SF_Native *na
                          : pool.workspace  ? "--workspace"
                                            : "distributed");
     bool certificate = cmd == CERTIFY_CMD || cmd == CHECK_CMD;
-    if (show_argv && cmd != PROVENANCE_CMD)
+    if (d.show_argv && cmd != PROVENANCE_CMD)
         return sfz_usage(&d, "--show-argv is only valid with provenance", commands[cmd]);
     if (certificate && argc - first != 1)
         return sfz_usage(&d, "certify and check-certificate require exactly one path after --",
@@ -496,7 +504,7 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, const SF_Native *na
         r.mode = SF_PLAN;
         if (cmd == PROVENANCE_CMD) {
             r.provenance = sfz_provenance_json;
-            r.provenance_user = &show_argv;
+            r.provenance_user = &d;
             if (!d.explain)
                 d.quiet = true;
         } else {
@@ -526,7 +534,7 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, const SF_Native *na
             return 1;
         native = &frozen;
     }
-    sfz_Front front = {.native = native};
+    sfz_Front front = {.native = native, .display = &d};
     if (native) {
         p.tests = native->tests;
         p.test_count = native->test_count;
@@ -611,12 +619,13 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, const SF_Native *na
         if (!status && cmd == TARGETS_CMD && d.verbose && !d.json && !d.quiet) {
             if (!native)
                 fprintf(stderr, "[sf3] %s -> %s\n", p.name, p.output);
-            for (size_t i = 0; built.links && i < built.cfg.count; i++)
-                if (built.links[i] && built.links[i]->name)
-                    fprintf(stderr, "[sf3] %s -> %s\n", built.links[i]->name,
+            for (size_t i = 0; built.owners && i < built.cfg.count; i++)
+                if (built.cfg.tasks[i].policy.discovery == SF_DEP_NONE && built.owners[i] &&
+                    built.owners[i]->name)
+                    fprintf(stderr, "[sf3] %s -> %s\n", built.owners[i]->name,
                             built.cfg.tasks[i].output);
         }
-        sfz_project_free(&built);
+        sfz_cli_unload(&built, front);
     } else {
         if (cmd == WATCH_CMD && !d.json && !d.quiet)
             fprintf(stderr, "[sf3] Watching %s every %zu ms%s\n",
@@ -629,7 +638,7 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, const SF_Native *na
             d.position = 0;
             d.waiting = 0;
             double start = sfz_clock_ms();
-            SF_Report report = sfz_cli_build(p, front, r, &d, database);
+            SF_Report report = sfz_cli_build(p, front, r, database);
             double elapsed = sfz_clock_ms() - start;
             status = report.result == SF_ERROR || (cmd == PROVENANCE_CMD && fflush(stdout) != 0);
             bool idle = cmd == WATCH_CMD && !status && !was_failed && report.result == SF_REUSED;
