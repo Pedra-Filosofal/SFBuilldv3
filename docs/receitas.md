@@ -2,6 +2,84 @@
 
 Execute os exemplos a partir da raiz do repositório. Veja também os [comandos da CLI](../README.md#comandos) e a [configuração de cache](cache.md).
 
+## Receita do projeto
+
+O comando `init` gera um exemplo com `SF_Project.recipe` e um teste de fumaça. Em uma receita própria, inclua o header com `SF_BUILD_IMPLEMENTATION` e `SF_BUILD_CLI` e adapte este trecho.
+
+```c
+int main(int argc, char **argv) {
+    SF_Test checks[] = {
+        {"smoke", SF_ARGS("{app}")},
+        {"version", SF_ARGS("{app}", "--version")}
+    };
+    SF_Project app = {
+        .name = "editor",
+        .recipe = {.source = "build.c", .flags = SF_ARGS("-O2"),
+                   .inputs = SF_ARGS("sf_build_v3.h")},
+        SF_TESTS(checks)
+    };
+    return sf_project_main(argc, argv, app);
+}
+```
+
+`./build --profile=debug -- editor` seleciona o executável do perfil. `./build test` substitui cada argumento inteiro `{app}` pelo caminho do programa e executa os testes na ordem de declaração, sem shell. O primeiro código de falha define o retorno, inclusive com `-k`. Em JSON, cada teste executado gera um evento `test` com nome e código.
+
+Compile a receita uma vez e execute-a na própria pasta, em um projeto confiável. Definir `.recipe.source` permite à CLI recompilar e reiniciar o executável com os mesmos argumentos antes do comando, inclusive para consultas e entre rodadas de `watch`. Ajuda, `init`, `doctor` e `recover` continuam acessíveis sem essa etapa. Sem `.recipe.source`, a atualização é manual. A API `sf_project` ignora as opções da CLI.
+
+- A CLI compara as datas de modificação da fonte e dos caminhos em `.recipe.inputs` com a do executável. Declare todos os headers relevantes. Após restaurar arquivos com datas antigas ou trocar de compilador, recompile manualmente.
+- A receita usa C11. Configure `.recipe.compiler`, `.recipe.driver` e `.recipe.flags` separadamente das opções do programa. O padrão usa a família GNU e a resolução de `CC`. Para CL, escolha `SF_DRIVER_MSVC` ou `SF_DRIVER_CLANG_CL` e configure o ambiente do SDK.
+- A compilação usa um temporário sob o lock `.sf-v3/recipe.lock`. Se falhar, a CLI devolve erro e preserva o executável anterior. Em POSIX a troca usa `rename`. No Windows a CLI move primeiro o executável antigo para `.sf-v3/recipe-backup/` e tenta restaurá-lo se a segunda operação falhar. Após uma interrupção entre essas operações, recupere a cópia ou recompile manualmente.
+
+Para usar clangd, rode `./build --compdb` no perfil desejado. O arquivo `compile_commands.json` acompanha a última configuração solicitada. A CLI guarda a impressão do conteúdo em `.sf-v3/compile_commands.digest` e recusa substituir um arquivo alheio ou editado. Mova o arquivo existente para outro nome se quiser que o SFBuild passe a gerenciá-lo. Use `./build compdb` para obter apenas o JSON em stdout.
+
+## Arena para declarações dinâmicas
+
+`SF_ARGS` é um literal composto com duração de bloco. Quando uma função auxiliar precisa devolver argumentos, use `SF_ARENA_ARGS` para copiar o vetor e as strings. O exemplo a seguir mantém as flags válidas até o retorno de `sf_project`.
+
+```c
+static const char *const *flags(SF_Arena *a) {
+    char local[] = "-DLEVEL=2";
+    return SF_ARENA_ARGS(a, "-Wall", local);
+}
+
+static SF_Report compile_app(void) {
+    SF_Arena a = {0};
+    SF_Project app = {.output = sf_arena_join(&a, "bin", "app"),
+                      .flags = flags(&a)};
+    SF_Report report = sf_project(app, (SF_Request){0});
+    sf_arena_free(&a);
+    return report;
+}
+```
+
+Use `SF_ARRAY(&a, SF_Unit, n)` para alocar `n` unidades zeradas e informe a contagem explicitamente. `sf_arena_strdup` copia uma string e `sf_arena_args` copia um vetor terminado por NULL. Os endereços permanecem estáveis até desfazer as alocações ou chamar `sf_arena_free`, que libera tudo e permite reutilizar a arena. Evite copiar uma arena em uso ou liberar ponteiros individuais. Pedidos de tamanho zero devolvem NULL. Falta de memória e estouro de tamanho encerram o processo.
+
+Para arrays C de tamanho conhecido, `SF_UNITS`, `SF_TARGETS`, `SF_CUSTOM_TASKS`, `SF_OUTPUTS`, `SF_PROJECTIONS` e `SF_TESTS` preenchem o ponteiro e a contagem no inicializador. Veja [o exemplo nativo](../examples/native/build.c). Esses atalhos exigem o array original.
+
+`SF_Request.command` recebe `request.user`, o índice da tarefa e os argumentos expandidos antes do despacho. Os argumentos são emprestados durante a chamada e podem incluir segredos. Copie-os com `sf_arena_args` se precisar retê-los.
+
+## Comandos e memória temporária
+
+Monte argumentos condicionais com `sf_cmd_append`. Para acrescentar um vetor terminado por NULL, use `sf_cmd_extend`. O exemplo copia o comando pronto para outra arena antes de desfazer as alocações temporárias.
+
+```c
+static const char *const *compile_args(SF_Arena *dest, SF_Arena *scratch,
+                                       const char *src, bool pic) {
+    SF_ArenaMark mark = sf_arena_save(scratch);
+    SF_Cmd cmd = {.arena = scratch};
+    sf_cmd_append(&cmd, "cc", "-c", src, "-o", "{out}");
+    if (pic)
+        sf_cmd_append(&cmd, "-fPIC");
+    const char *const *result = sf_arena_args(dest, cmd.argv);
+    sf_arena_rewind(scratch, mark);
+    return result;
+}
+```
+
+Use arenas distintas para `dest` e `scratch`. Cada arena pertence a uma thread por vez. Consuma as marcas uma vez, da mais recente para a mais antiga. `sf_arena_rewind` retorna `false` para uma marca de outra arena, já consumida ou fora de ordem. A operação libera inclusive os blocos grandes criados após a marca. Ela invalida todos os ponteiros alocados desde então. Termine de consumir comandos e callbacks antes de voltar à marca.
+
+`SF_Cmd` toma as strings emprestadas e mantém o terminador NULL. O vetor pode mudar de endereço ao crescer. Atribua `cmd.argv` à tarefa só depois do último acréscimo e preserve os argumentos até o retorno do motor. Para execução direta sem placeholders, use `SF_Command run = sf_cmd_command(&cmd)` e `sf_run(&run)`. Com `SF_Cmd cmd = {0}`, chame `sf_cmd_free(&cmd)` ao terminar. Com `.arena`, toda a memória do vetor pertence à arena.
+
 ## Receitas fora do adaptador C
 
 Veja `examples/dag/build.c`. A receita declara um consumidor antes do produtor. O motor calcula a ordem, ordena linhas com `sort` e copia o resultado com `cp`. Se a entrada for apenas reordenada, o produtor volta a rodar e o consumidor reutiliza o resultado anterior.

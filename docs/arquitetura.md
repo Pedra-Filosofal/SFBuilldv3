@@ -16,7 +16,8 @@ Os módulos em [src/](../src/) formam o [header distribuído](../dist/sf_build_v
 | `certificate.inc` | Leitura, gravação e vínculo do certificado ao escopo da sessão |
 | `diagnostics.inc`, `report.inc` | Comparação de componentes da ação, encadeamento de causas, proveniência e saída JSON da CLI |
 | `session.inc` | Lock, consulta, execução, aceitação, verificação e commit |
-| `native.inc`, `project.inc`, `depfile.inc`, `msvc.inc`, `cli.inc` | Tradução de alvos e do projeto C, leitura de dependências e CLI opcional |
+| `native.inc`, `project.inc`, `depfile.inc`, `msvc.inc` | Tradução de alvos e do projeto C e leitura de dependências |
+| `cli.inc`, `terminal.inc`, `cli_tools.inc`, `recipe.inc` | CLI opcional, apresentação, comandos auxiliares e atualização do executável da receita |
 
 `SF_Context` referencia configuração, grafo e histórico somente para leitura. `SF_ObsEpoch` guarda a observação inicial E0. A execução guarda os produtos e descobertas novas em uma camada separada. O consumidor calcula sua ação com a projeção escolhida para cada entrada já disponível. Uma nova época E1 relê entradas, ferramentas e produtos, e recalcula as ações. Aceitação exige evidências completas, contexto estável e confirmações de término. Um erro anterior ao commit inicia uma tentativa de restauração em ordem topológica inversa.
 
@@ -32,7 +33,7 @@ Um dicionário de caminhos ordenado é numerado na mesma ordem em que é escrito
 
 ## Limites e premissas
 
-- A receita C suporta GCC/Clang, MSVC e clang-cl. Os dois drivers CL cobrem executáveis e bibliotecas estáticas. DLLs e produtos laterais requerem regras explícitas. A receita continua sem autorrecompilação e sem coleta automática de arquivos extras de cobertura.
+- A receita C suporta GCC/Clang, MSVC e clang-cl. Os dois drivers CL cobrem executáveis e bibliotecas estáticas. DLLs, produtos laterais e arquivos extras de cobertura requerem regras explícitas. A [autorrecompilação da receita](receitas.md#receita-do-projeto) é opcional e precede a execução do motor.
 - Por padrão, entradas e produtos são observados por conteúdo e bits de modo em POSIX. É obrigatório declarar os arquivos lidos, inclusive bibliotecas em `libraries`. Indique os diretórios de busca mutáveis em `includes` ou `roots`. Caminhos de trabalho devem ser relativos, canônicos, sem aliases ou links simbólicos e com caixa consistente. O nome de invocação de `CC` é preservado, inclusive quando ele é um link. Toolchain, SDK e dependências externas implícitas devem permanecer estáveis. Ajuste `toolchain.identity` para distinguir versões externas.
 - Em projetos C, o conjunto de nomes de todas as raízes observadas participa da identidade de compilação. Assim, a criação de um header opcional é percebida inclusive com macros e comentários. Uma adição sem relação com o build também pode recompilar unidades. O motor relê em E1 os arquivos que exigem evidência de conteúdo.
 - Por padrão todo o ambiente herdado participa da identidade. `environment` permite selecionar nomes se as demais variáveis forem irrelevantes. As ferramentas recebem `SOURCE_DATE_EPOCH=946684800` quando ausente. A chave compartilhada permite o reuso entre cópias compatíveis.

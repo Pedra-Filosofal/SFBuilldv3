@@ -166,6 +166,10 @@ def main():
         exe = compile_test(work, "tests/kernel.c", args.cc)
         sp.run([exe], cwd=exe.parent, check=True)
         if args.suite in ("native", "all"):
+            if os.name == "nt" or sys.platform == "darwin":
+                exe = compile_test(work, "tests/integration/arena.c", args.cc)
+                sp.run([exe], cwd=exe.parent, check=True)
+                sp.run([sys.executable, root / "tests/cli_ux.py", args.cc], check=True)
             if os.name == "nt":
                 windows_tests(work, args.cc)
             elif sys.platform == "darwin":

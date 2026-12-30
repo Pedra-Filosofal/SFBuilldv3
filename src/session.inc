@@ -237,8 +237,8 @@ static SF_Certificate *sfz_issue(const SF_Context *ctx, sfz_History *h) {
         sfz_insert(&claims->index, row.path, n++);
     }
     claims->count = n;
-    sfz_release_arena(&claims->details);
-    claims->details = (sfz_Arena){0};
+    sf_arena_free(&claims->details);
+    claims->details = (SF_Arena){0};
     return c;
 }
 
@@ -319,18 +319,18 @@ static SF_Report sfz_session(const SF_Config *cfg, SF_Request request, const SF_
             return rep;
         }
     }
-    sfz_Arena arena = {0};
+    SF_Arena arena = {0};
     sfz_Graph graph = {0};
     sfz_History history = {0};
-    const char *path = sfz_join(&arena, cfg->state, "history.sf3");
-    const char *lock = sfz_join(&arena, cfg->state, "session.lock");
+    const char *path = sf_arena_join(&arena, cfg->state, "history.sf3");
+    const char *lock = sf_arena_join(&arena, cfg->state, "session.lock");
     char *workspace = r->shared.directory ? sf_cwd() : NULL;
     const SF_Context ctx = {cfg,
                             &graph,
                             proof ? &proof->claims : &history,
                             r,
-                            sfz_join(&arena, cfg->state, "pending"),
-                            sfz_join(&arena, cfg->state, "objects"),
+                            sf_arena_join(&arena, cfg->state, "pending"),
+                            sf_arena_join(&arena, cfg->state, "objects"),
                             workspace,
                             certifying};
     int fd = -1;
@@ -400,7 +400,7 @@ end:
     free(workspace);
     sfz_graph_free(&graph);
     sfz_history_free(&history);
-    sfz_release_arena(&arena);
+    sf_arena_free(&arena);
     return rep;
 }
 

@@ -23,7 +23,7 @@ typedef struct {
     sfz_Map index;
     sfz_Record *rows;
     size_t count;
-    sfz_Arena details;
+    SF_Arena details;
 } sfz_History;
 /* Transport is optional. If both sides identify a scope, they must agree. */
 static bool sfz_scope_matches(const sfz_Record *old, SF_Digest scope) {
@@ -41,7 +41,7 @@ static void sfz_history_free(sfz_History *h) {
     free(h->rows);
     free(h->index.v);
     sf_paths_free(&h->names);
-    sfz_release_arena(&h->details);
+    sf_arena_free(&h->details);
 }
 /* SF3H reserves up to one million bytes for auxiliary diagnostics. The
    optional details do not participate in sf_decide. */

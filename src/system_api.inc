@@ -8,6 +8,8 @@ typedef struct {
     const char *in, *out, *err;
     bool append_out, append_err, stderr_to_stdout;
 } SF_Command;
+/* Borrow a completed builder as a process command. */
+SF_Command sf_cmd_command(const SF_Cmd *cmd);
 typedef struct {
     uintptr_t handle;
 } SF_Process;

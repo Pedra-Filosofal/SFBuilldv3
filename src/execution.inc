@@ -12,6 +12,7 @@ typedef struct {
     size_t *queue, *degree;
     size_t tail, done, active;
     sfz_Job *jobs;
+    SF_Arena scratch; /* only the scheduler's synchronous spawn path */
     SF_Explanation *causes;
     size_t *busy, next_worker;
     bool changed, history_dirty;
@@ -38,7 +39,7 @@ static void sfz_execution_free(SF_Execution *x, size_t n) {
     for (size_t i = 0; i < n; i++)
         free(x->discovered[i].v);
     free(x->names.index.v);
-    sfz_release_arena(&x->names.storage);
+    sf_arena_free(&x->names.storage);
     sfz_values_free(&x->extra);
     free(x->discovered);
     free(x->undo);
@@ -47,6 +48,7 @@ static void sfz_execution_free(SF_Execution *x, size_t n) {
     free(x->comparison);
     free(x->receipts);
     free(x->jobs);
+    sf_arena_free(&x->scratch);
     free(x->busy);
     free(x->causes);
     free(x->queue);

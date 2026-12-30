@@ -1,0 +1,98 @@
+"""Exercise the public starter workspace and its self-rebuilding driver."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def check(work, cc):
+    cl = cc in ("cl", "clang-cl")
+    suffix = ".exe" if os.name == "nt" else ""
+    exe = work / ("build" + suffix)
+    header = work / "sf_build_v3.h"
+    recipe = work / "build.c"
+    shutil.copy(ROOT / "dist/sf_build_v3.h", header)
+
+    def compile_driver(src):
+        if cl:
+            cmd = [cc, "/nologo", "/std:c11", "/D_CRT_SECURE_NO_WARNINGS", "/I.", src, "/Fe" + exe.name]
+        else:
+            cmd = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I.", src, "-o", exe.name]
+        sp.run(cmd, cwd=work, check=True, timeout=120)
+
+    def run(*args, code=0):
+        p = sp.run([exe, *args], cwd=work, env=dict(os.environ, CC=cc), text=True,
+                   capture_output=True, timeout=90)
+        assert p.returncode == code, (args, p.returncode, p.stdout, p.stderr)
+        return p
+
+    compile_driver(ROOT / "tools/sf.c")
+    run("init")
+    starter = recipe.read_text()
+    run("init", code=1)
+    assert recipe.read_text() == starter
+    assert run("why", "--help").stdout == run("help", "why").stdout
+    assert "Try 'build'" in run("buid", code=2).stderr
+    assert "SF_TESTS" in run("test", code=2).stderr
+    if cl:
+        driver = "SF_DRIVER_MSVC" if cc == "cl" else "SF_DRIVER_CLANG_CL"
+        starter = starter.replace(".recipe = {", ".toolchain.driver = " + driver +
+                                  ', .recipe = {.driver = ' + driver +
+                                  ', .flags = SF_ARGS("/D_CRT_SECURE_NO_WARNINGS"), ')
+        recipe.write_text(starter)
+    compile_driver(recipe.name)
+    report = run("doctor").stdout
+    assert "Compiler" in report and "Linker" in report and "History" in report
+    error = run("doctor", "--cc=missing-tool-123", "--json", code=1)
+    assert "PATH" in json.loads(error.stderr.splitlines()[0])["hint"]
+    assert not (work / ".sf-v3").exists()
+
+    db = work / "compile_commands.json"
+    db.write_text("owned by user")
+    run("--compdb", code=1)
+    assert db.read_text() == "owned by user"
+    db.unlink()
+    assert "[1/1] CC" in run("--", "src/main.c").stderr
+    assert not (work / ("app" + suffix)).exists()
+    built = run("test", "--compdb", "--verbose")
+    assert "PASS smoke" in built.stderr and "Hello, SFBuild!" in built.stdout
+    assert "[sf3] $" in built.stderr and "{out}" not in built.stderr
+    data = json.loads(db.read_text())
+    assert data == json.loads(run("compdb").stdout)
+    assert data[0]["file"] == "src/main.c" and "{dep}" not in str(data)
+    stamp = db.stat().st_mtime_ns
+    run("--compdb", "--", "app")
+    assert stamp == db.stat().st_mtime_ns
+    assert run("why").stderr.strip() == "[sf3] Up to date | 2 reusable"
+    assert "src/main.c" in run("why", "-v").stderr
+    run("--compdb", "--profile=debug", "--", "app")
+    assert data != json.loads(db.read_text())
+    db.write_text("edited")
+    run("--compdb", code=1)
+    assert db.read_text() == "edited"
+
+    old = exe.read_bytes()
+    recipe.write_text("#error invalid recipe\n")
+    assert "recipe refresh failed" in run("test", code=1).stderr
+    assert exe.read_bytes() == old
+    recipe.write_text(starter.replace('"smoke", SF_ARGS("{app}")',
+                                      '"one", SF_ARGS("{app}")}, {"two", SF_ARGS("{app}")'))
+    out = run("test", "--fast").stderr
+    assert "RECIPE build.c" in out and "PASS two" in out and "[fast]" in out
+    assert "RECIPE" not in run("test").stderr
+    (work / "src/main.c").write_text("int main(void) { return 7; }\n")
+    assert "1 skipped" in run("test", code=7).stderr
+    assert "2 failed" in run("test", "-k", code=7).stderr
+    header.write_bytes(header.read_bytes() + b"\n")
+    assert "RECIPE build.c" in run("build").stderr
+    print("CLI: starter, doctor, targets, tests, IDE database and driver refresh OK")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="sf3 ux ") as tmp:
+        check(Path(tmp).resolve(), sys.argv[1] if len(sys.argv) > 1 else "gcc")

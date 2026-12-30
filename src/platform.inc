@@ -72,7 +72,7 @@ static void *sf_priv_zero(size_t n, size_t size) {
     return p;
 }
 
-/* Private monotonic storage. Only fixed-size, scope-owned allocations
+/* Monotonic storage. Only fixed-size, scope-owned allocations
    belong here. Never realloc a block or individually free a returned pointer.
    The header has fundamental alignment; byte strings need no padding. */
 typedef union sfz_Block {
@@ -87,12 +87,8 @@ typedef union sfz_Block {
     max_align_t alignment;
 #endif
 } sfz_Block;
-typedef struct {
-    sfz_Block *head;
-    size_t next_size;
-} sfz_Arena;
 
-static void *sfz_alloc(sfz_Arena *a, size_t bytes, size_t alignment) {
+static void *sfz_alloc(SF_Arena *a, size_t bytes, size_t alignment) {
     sfz_Block *b = a->head;
     size_t pad = b ? (alignment - b->h.used % alignment) % alignment : 0;
     size_t left = b ? b->h.capacity - b->h.used : 0;
@@ -121,15 +117,52 @@ static void *sfz_alloc(sfz_Arena *a, size_t bytes, size_t alignment) {
     b->h.used += pad + bytes;
     return p;
 }
-static void sfz_release_arena(sfz_Arena *a) {
-    while (a->head) {
-        sfz_Block *b = a->head;
-        a->head = b->h.next;
+void *sf_arena_alloc(SF_Arena *a, size_t bytes) {
+    return sfz_alloc(a, bytes, _Alignof(sfz_Block));
+}
+void *sf_arena_calloc(SF_Arena *a, size_t count, size_t width) {
+    if (!count || !width)
+        return NULL;
+    if (count > SIZE_MAX / width)
+        sf_priv_oom();
+    return memset(sf_arena_alloc(a, count * width), 0, count * width);
+}
+static void sfz_pop_blocks(sfz_Block **link, sfz_Block *stop) {
+    while (*link != stop) {
+        sfz_Block *b = *link;
+        *link = b->h.next;
         free(b);
     }
-    a->next_size = 0;
 }
-static char *sfz_arena_string(sfz_Arena *a, const char *s, const char *suffix) {
+SF_ArenaMark sf_arena_save(SF_Arena *a) {
+    sfz_Block *b = a->head;
+    if (a->serial == UINT64_MAX)
+        sf_priv_oom();
+    SF_ArenaMark mark = {a, b, b ? b->h.next : NULL, b ? b->h.used : 0, a->next_size,
+                         ++a->serial, a->top};
+    a->top = mark.id;
+    return mark;
+}
+bool sf_arena_rewind(SF_Arena *a, SF_ArenaMark mark) {
+    if (!a || mark.owner != a || !mark.id || mark.id != a->top)
+        return false;
+    sfz_pop_blocks(&a->head, mark.head);
+    if (mark.head) {
+        /* Large blocks inserted just behind the saved head are newer too.
+           All older links past the saved successor are immutable. */
+        sfz_pop_blocks(&mark.head->h.next, mark.next);
+        mark.head->h.used = mark.used;
+    }
+    a->next_size = mark.next_size;
+    a->top = mark.previous;
+    return true;
+}
+void sf_arena_free(SF_Arena *a) {
+    sfz_pop_blocks(&a->head, NULL);
+    a->next_size = 0;
+    a->top = 0;
+}
+static char *sfz_arena_string(SF_Arena *a, const char *s, const char *suffix) {
     size_t n = strlen(s), m = strlen(suffix);
     if (n > SIZE_MAX - m - 1)
         sf_priv_oom();
@@ -137,6 +170,58 @@ static char *sfz_arena_string(sfz_Arena *a, const char *s, const char *suffix) {
     memcpy(p, s, n);
     memcpy(p + n, suffix, m + 1);
     return p;
+}
+char *sf_arena_strdup(SF_Arena *a, const char *s) {
+    return sfz_arena_string(a, s, "");
+}
+static size_t sfz_len(const char *const *v) {
+    size_t n = 0;
+    while (v && v[n])
+        n++;
+    return n;
+}
+const char *const *sf_arena_args(SF_Arena *a, const char *const *args) {
+    size_t n = sfz_len(args);
+    const char **v = SF_ARRAY(a, const char *, n + 1);
+    for (size_t i = 0; i < n; i++)
+        v[i] = sf_arena_strdup(a, args[i]);
+    return v;
+}
+
+void sf_cmd_extend(SF_Cmd *cmd, const char *const *argv) {
+    size_t n = sfz_len(argv);
+    if (!n)
+        return;
+    size_t limit = SIZE_MAX / sizeof *cmd->argv;
+    if (n >= limit || cmd->count >= limit - n)
+        sf_priv_oom();
+    size_t need = cmd->count + n + 1;
+    const char **v = cmd->argv;
+    if (need > cmd->capacity) {
+        size_t cap = cmd->capacity ? cmd->capacity : 4;
+        while (cap < need)
+            cap = cap > limit / 2 ? need : cap * 2;
+        v = cmd->arena ? sfz_alloc(cmd->arena, cap * sizeof *v, _Alignof(const char *))
+                       : sf_priv_mem(NULL, cap * sizeof *v);
+        if (cmd->count)
+            memcpy(v, cmd->argv, cmd->count * sizeof *v);
+        cmd->capacity = cap;
+    }
+    /* Keep the previous vector alive through self-extension. */
+    memmove(v + cmd->count, argv, n * sizeof *v);
+    if (!cmd->arena && v != cmd->argv)
+        free(cmd->argv);
+    cmd->argv = v;
+    cmd->count += n;
+    v[cmd->count] = NULL;
+}
+void sf_cmd_free(SF_Cmd *cmd) {
+    if (!cmd->arena)
+        free(cmd->argv);
+    *cmd = (SF_Cmd){.arena = cmd->arena};
+}
+SF_Command sf_cmd_command(const SF_Cmd *cmd) {
+    return (SF_Command){.argv = (char *const *)cmd->argv};
 }
 
 /* Store: a typed sequence owns storage; its element semantics stay with
@@ -177,16 +262,20 @@ static char *sfz_slice(const char *p, size_t n) {
 static char *sfz_dup(const char *p) {
     return sfz_slice(p, strlen(p));
 }
-static char *sfz_cat(const char *a, const char *b, bool sep) {
+static char *sfz_concat(SF_Arena *arena, const char *a, const char *b, bool sep) {
     size_t n = strlen(a), m = strlen(b);
     if (m > SIZE_MAX - n - 2)
         sf_priv_oom();
-    char *r = sf_priv_mem(NULL, n + m + sep + 1);
+    size_t size = n + m + sep + 1;
+    char *r = arena ? sfz_alloc(arena, size, 1) : sf_priv_mem(NULL, size);
     memcpy(r, a, n);
     if (sep)
         r[n++] = '/';
     memcpy(r + n, b, m + 1);
     return r;
+}
+static char *sfz_cat(const char *a, const char *b, bool sep) {
+    return sfz_concat(NULL, a, b, sep);
 }
 
 static void sfz_pause(unsigned ms) {
@@ -1093,14 +1182,20 @@ const char *sf_path_name(const char *p) {
     const char *s = strrchr(p, '/');
     return s ? s + 1 : p;
 }
-char *sf_path_join(const char *a, const char *b) {
+static char *sfz_join_path(SF_Arena *arena, const char *a, const char *b) {
     if (!a || !b)
         return NULL;
     if (!*a || !*b)
-        return sfz_dup(*a ? a : b);
+        return sfz_concat(arena, a, b, false);
     while (*b == '/')
         b++;
-    return sfz_cat(a, b, a[strlen(a) - 1] != '/');
+    return sfz_concat(arena, a, b, a[strlen(a) - 1] != '/');
+}
+char *sf_path_join(const char *a, const char *b) {
+    return sfz_join_path(NULL, a, b);
+}
+char *sf_arena_join(SF_Arena *arena, const char *a, const char *b) {
+    return sfz_join_path(arena, a, b);
 }
 char *sf_path_parent(const char *p) {
     if (!p || !*p)

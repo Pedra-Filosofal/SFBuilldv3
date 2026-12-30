@@ -1,5 +1,5 @@
 typedef struct {
-    sfz_Arena storage;
+    SF_Arena storage;
     SF_Paths sources;
     SF_Config cfg;
     char *cc;
@@ -8,18 +8,14 @@ typedef struct {
 static void sfz_project_free(sfz_Project *p) {
     sf_paths_free(&p->sources);
     free(p->cc);
-    sfz_release_arena(&p->storage);
+    sf_arena_free(&p->storage);
 }
-static const char **sfz_vector(sfz_Arena *a, size_t n) {
+static const char **sfz_vector(SF_Arena *a, size_t n) {
     if (n >= SIZE_MAX / sizeof(char *))
         sf_priv_oom();
     const char **v = sfz_alloc(a, (n + 1) * sizeof *v, _Alignof(const char *));
     v[n] = NULL;
     return v;
-}
-static void sfz_append(const char **v, size_t *at, const char *const *s) {
-    for (size_t i = 0; s && s[i]; i++)
-        v[(*at)++] = s[i];
 }
 /* SF_Project and explicit native declarations share the same translation.
    Deduplicate search roots without reordering the compiler's arguments. */
@@ -27,7 +23,7 @@ typedef struct {
     const char **v;
     size_t n, cap;
     sfz_Map index;
-    sfz_Arena *storage;
+    SF_Arena *storage;
     bool unbounded;
 } sfz_Roots;
 static bool sfz_add_root(sfz_Roots *roots, const char *dir, const SF_Request *r) {
@@ -135,89 +131,72 @@ static bool sfz_native_roots(sfz_Project *p, const SF_Native *pr, const SF_Reque
     free(roots.v);
     return ok;
 }
-static SF_Task sfz_compile_unit(sfz_Arena *a, const SF_NativeTarget *t, const SF_Unit *u,
+/* Also used to omit the transient dependency options from compdb. */
+static const char *const *sfz_dependency_flags(SF_Driver driver) {
+    static const char *const msvc[] = {"/sourceDependencies", "{dep}", NULL};
+    static const char *const clang_cl[] = {"/clang:-MD", "/clang:-MF", "/clang:{dep}",
+                                           "/clang:-MT", "/clang:sf",  NULL};
+    static const char *const gnu[] = {"-MD", "-MF", "{dep}", "-MT", "sf", NULL};
+    return driver == SF_DRIVER_MSVC ? msvc : driver == SF_DRIVER_CLANG_CL ? clang_cl : gnu;
+}
+static SF_Task sfz_compile_unit(SF_Arena *a, const SF_NativeTarget *t, const SF_Unit *u,
                                 const char *cc, const char *const *includes) {
-    const char **inputs = sfz_vector(a, 1 + sfz_len(u->inputs));
-    size_t m = 0;
-    inputs[m++] = u->source;
-    sfz_append(inputs, &m, u->inputs);
-    size_t ni = sfz_len(includes);
-    bool pic = t->kind == SF_SHARED_LIBRARY;
+    SF_Cmd inputs = {.arena = a}, args = {.arena = a};
+    sf_cmd_append(&inputs, u->source);
+    sf_cmd_extend(&inputs, u->inputs);
     SF_Driver driver = t->toolchain.driver;
     bool cl = driver != SF_DRIVER_GNU;
-    size_t tail = driver == SF_DRIVER_MSVC ? 6 : 9;
-    const char **args = sfz_vector(a, 1 + pic + sfz_len(t->toolchain.compile_flags) +
-                                          sfz_len(t->flags) + sfz_len(u->flags) + 2 * ni + tail);
-    size_t k = 0;
-    args[k++] = cc;
-    if (pic)
-        args[k++] = "-fPIC";
-    sfz_append(args, &k, t->toolchain.compile_flags);
-    sfz_append(args, &k, t->flags);
-    sfz_append(args, &k, u->flags);
-    for (size_t j = 0; j < ni; j++) {
-        args[k++] = cl ? "/I" : "-I";
-        args[k++] = includes[j];
-    }
-    /* Keep the dependency switches last so compdb can omit them. */
-    if (driver == SF_DRIVER_MSVC)
-        sfz_append(args, &k,
-                   SF_ARGS("/nologo", "/c", "/Fo{out}", u->source, "/sourceDependencies", "{dep}"));
-    else if (driver == SF_DRIVER_CLANG_CL)
-        sfz_append(args, &k,
-                   SF_ARGS("/nologo", "/c", "/Fo{out}", u->source, "/clang:-MD", "/clang:-MF",
-                           "/clang:{dep}", "/clang:-MT", "/clang:sf"));
+    sf_cmd_append(&args, cc);
+    if (t->kind == SF_SHARED_LIBRARY)
+        sf_cmd_append(&args, "-fPIC");
+    sf_cmd_extend(&args, t->toolchain.compile_flags);
+    sf_cmd_extend(&args, t->flags);
+    sf_cmd_extend(&args, u->flags);
+    for (size_t j = 0; includes && includes[j]; j++)
+        sf_cmd_append(&args, cl ? "/I" : "-I", includes[j]);
+    if (cl)
+        sf_cmd_append(&args, "/nologo", "/c", "/Fo{out}", u->source);
     else
-        sfz_append(args, &k,
-                   SF_ARGS("-c", u->source, "-o", "{out}", "-MD", "-MF", "{dep}", "-MT", "sf"));
+        sf_cmd_append(&args, "-c", u->source, "-o", "{out}");
+    sf_cmd_extend(&args, sfz_dependency_flags(driver));
     return (SF_Task){.output = u->object,
-                     .inputs = inputs,
-                     .argv = args,
+                     .inputs = inputs.argv,
+                     .argv = args.argv,
                      .policy = {.discovery = driver == SF_DRIVER_MSVC ? SF_DEP_MSVC : SF_DEP_GNU,
                                 .toolchain = t->toolchain,
                                 .execution = t->execution}};
 }
-static SF_Task sfz_link_target(sfz_Arena *a, const SF_NativeTarget *t, const char *cc) {
-    size_t n = t->unit_count + sfz_len(t->libraries), m = 0;
-    const char **inputs = sfz_vector(a, n);
-    while (m < t->unit_count) {
-        inputs[m] = t->units[m].object;
-        m++;
-    }
-    sfz_append(inputs, &m, t->libraries);
+static SF_Task sfz_link_target(SF_Arena *a, const SF_NativeTarget *t, const char *cc) {
+    SF_Cmd inputs = {.arena = a}, cmd = {.arena = a};
+    for (size_t i = 0; i < t->unit_count; i++)
+        sf_cmd_append(&inputs, t->units[i].object);
+    sf_cmd_extend(&inputs, t->libraries);
     bool archive = t->kind == SF_ARCHIVE;
-    bool shared = t->kind == SF_SHARED_LIBRARY;
-    const char **cmd = sfz_vector(a, 3 + shared + n + sfz_len(t->link_flags));
-    size_t k = 0;
     const SF_Toolchain *tools = &t->toolchain;
     const char *ar = t->archiver ? t->archiver : tools->archiver;
     const char *ld = t->linker ? t->linker : tools->linker;
     if (tools->driver != SF_DRIVER_GNU) {
         bool msvc = tools->driver == SF_DRIVER_MSVC;
-        cmd[k++] = archive ? (ar ? ar : (msvc ? "lib" : "llvm-lib"))
-                           : (ld ? ld : (msvc ? "link" : "lld-link"));
-        cmd[k++] = "/NOLOGO";
-        cmd[k++] = "/OUT:{out}";
-        sfz_append(cmd, &k, inputs);
-        sfz_append(cmd, &k, t->link_flags);
+        const char *tool = archive ? (ar ? ar : (msvc ? "lib" : "llvm-lib"))
+                                   : (ld ? ld : (msvc ? "link" : "lld-link"));
+        sf_cmd_append(&cmd, tool, "/NOLOGO", "/OUT:{out}");
+        sf_cmd_extend(&cmd, inputs.argv);
+        sf_cmd_extend(&cmd, t->link_flags);
     } else if (archive) {
-        cmd[k++] = ar ? ar : "ar";
-        /* Archiver capabilities are a property of the toolchain, not the host OS. */
-        cmd[k++] = t->archive_mode == SF_AR_DETERMINISTIC ? "rcsD" : "rcs";
-        cmd[k++] = "{out}";
-        sfz_append(cmd, &k, inputs);
+        sf_cmd_append(&cmd, ar ? ar : "ar", t->archive_mode == SF_AR_DETERMINISTIC ? "rcsD" : "rcs",
+                      "{out}");
+        sf_cmd_extend(&cmd, inputs.argv);
     } else {
-        cmd[k++] = ld ? ld : cc;
-        if (shared)
-            cmd[k++] = "-shared";
-        sfz_append(cmd, &k, inputs);
-        sfz_append(cmd, &k, t->link_flags);
-        cmd[k++] = "-o";
-        cmd[k++] = "{out}";
+        sf_cmd_append(&cmd, ld ? ld : cc);
+        if (t->kind == SF_SHARED_LIBRARY)
+            sf_cmd_append(&cmd, "-shared");
+        sf_cmd_extend(&cmd, inputs.argv);
+        sf_cmd_extend(&cmd, t->link_flags);
+        sf_cmd_append(&cmd, "-o", "{out}");
     }
     return (SF_Task){.output = t->output,
-                     .inputs = inputs,
-                     .argv = cmd,
+                     .inputs = inputs.argv,
+                     .argv = cmd.argv,
                      .policy = {.publication = t->kind == SF_EXECUTABLE ? SF_PROGRAM : SF_FILE,
                                 .toolchain = t->toolchain,
                                 .execution = t->execution}};
@@ -335,7 +314,7 @@ static bool sfz_native_init(sfz_Project *p, const SF_Native *pr, const SF_Reques
     if (!n)
         return sfz_declaration(r, SIZE_MAX, NULL,
                                "native project expected at least one target or task, got none");
-    sfz_Arena *a = &p->storage;
+    SF_Arena *a = &p->storage;
     SF_Task *tasks = sfz_alloc(a, n * sizeof *tasks, _Alignof(SF_Task));
     p->cfg.tasks = tasks;
     p->cfg.count = n;

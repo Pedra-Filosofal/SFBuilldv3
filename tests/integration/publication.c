@@ -125,7 +125,7 @@ static void escapes(void) {
     assert(!strcmp(deps.v[1], "a\\b") && !strcmp(deps.v[2], "a:b") && !strcmp(deps.v[3], "a b"));
     free(deps.v);
     free(d.index.v);
-    sfz_release_arena(&d.storage);
+    sf_arena_free(&d.storage);
     puts("Depfile escapes: double backslash, colon and space OK");
 }
 static void modes(void) {
@@ -198,7 +198,7 @@ static void remote(void) {
 static void archives(void) {
     SF_Unit u = {.source = "a.c", .object = "a.o"};
     SF_NativeTarget t = {.kind = SF_ARCHIVE, .output = "lib.a", .units = &u, .unit_count = 1};
-    sfz_Arena a = {0};
+    SF_Arena a = {0};
     assert(!strcmp(sfz_link_target(&a, &t, "cc").argv[1], "rcs"));
     t.archiver = "custom-ar";
     assert(!strcmp(sfz_link_target(&a, &t, "cc").argv[1], "rcs"));
@@ -207,7 +207,7 @@ static void archives(void) {
     t.archiver = NULL;
     t.archive_mode = SF_AR_PORTABLE;
     assert(!strcmp(sfz_link_target(&a, &t, "cc").argv[1], "rcs"));
-    sfz_release_arena(&a);
+    sf_arena_free(&a);
     puts("Archive adapter: default rcs, explicit deterministic and portable modes OK");
 }
 int main(void) {

@@ -85,7 +85,7 @@ static bool sfz_admit(const SF_Context *ctx, const SF_ObsEpoch *e, SF_Execution 
         }
         host = d->workers[j->worker].host;
     }
-    if (!sfz_start(ctx, e, j)) {
+    if (!sfz_start(ctx, e, j, &x->scratch)) {
         sfz_release_job(g, j);
         return sfz_error(r, SF_DIAG_PROCESS, i, path, "cannot launch command");
     }

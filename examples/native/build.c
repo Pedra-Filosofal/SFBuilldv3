@@ -35,12 +35,9 @@ int main(int argc, char **argv) {
 
     SF_Output files[] = {{"gen/answer.c", SF_FILE}, {"gen/answer.h", SF_FILE}};
     SF_Projection bytes[] = {SF_CONTENT};
-    SF_Task generator = {.outputs = files,
-                         .output_count = 2,
-                         .inputs = SF_ARGS("src/number.txt"),
-                         .projections = bytes,
-                         .projection_count = 1,
-                         .argv = SF_ARGS(argv[0], "generate", "{out:0}", "{out:1}")};
+    SF_Task generators[] = {{SF_OUTPUTS(files), .inputs = SF_ARGS("src/number.txt"),
+                             SF_PROJECTIONS(bytes),
+                             .argv = SF_ARGS(argv[0], "generate", "{out:0}", "{out:1}")}};
     SF_Unit main_unit = {.source = "src/main.c", .object = "obj/main.o"};
     SF_Unit answer = {
         .source = "gen/answer.c", .object = "obj/answer.o", .inputs = SF_ARGS("gen/answer.h")};
@@ -53,10 +50,8 @@ int main(int argc, char **argv) {
         {.kind = SF_ARCHIVE, .output = "bin/libanswer.a", .units = &answer, .unit_count = 1}};
     SF_Native native = {.state = ".sf-native",
                         .roots = SF_ARGS("src"),
-                        .targets = targets,
-                        .count = 2,
-                        .tasks = &generator,
-                        .task_count = 1};
+                        SF_TARGETS(targets),
+                        SF_CUSTOM_TASKS(generators)};
     SF_Request request = {.jobs = 4, .cache = true, .observer = {diagnostics, NULL}};
     if (argc == 2 && !strcmp(argv[1], "clean"))
         request.mode = SF_CLEAN;

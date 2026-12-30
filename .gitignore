@@ -16,6 +16,7 @@
 __pycache__/
 .sf-v3/
 /examples/*/build
+/examples/*/compile_commands.json
 /examples/*/app
 /examples/dag/.sf3/
 /examples/dag/out/

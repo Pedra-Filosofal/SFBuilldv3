@@ -23,6 +23,8 @@ As suítes usam diretórios temporários. Os programas em [tests/integration/](.
 
 ### Testes por plataforma
 
+A suíte nativa inclui [o teste de arena](../tests/integration/arena.c) e [o fluxo da CLI](../tests/cli_ux.py). Este cria um projeto temporário, verifica a proteção dos arquivos do usuário e exercita a atualização da receita com sucesso e com falha. Para reproduzir só esse fluxo, rode `python tests/cli_ux.py gcc`.
+
 - **Windows** usa GCC/MinGW por padrão. Testa Win32, o exemplo `hello` e os adaptadores encontrados no PATH. Para exigir um driver específico, execute `python tools/check.py native --cc cl` ou `python tools/check.py native --cc clang-cl` em um terminal x64 com o SDK do Windows e os headers do Visual Studio configurados.
 - **Linux** requer GCC, GNU ar, Bash e utilitários POSIX. A suíte [tests/run.py](../tests/run.py) compila os testes de integração, simula kqueue e compara builds incrementais com builds limpos. Para os testes opcionais em [tests/platform/](../tests/platform/), `clang_cl.py` usa Zig e `ssh_loopback.py` requer OpenSSH local.
 - **macOS** usa Apple Clang para o núcleo, a API, os workers simulados e os certificados.

@@ -1,7 +1,7 @@
 /* Dependency spelling is owned once per round, not once per incidence. */
 typedef struct {
     sfz_Map index;
-    sfz_Arena storage;
+    SF_Arena storage;
 } sfz_Dictionary;
 static char *sfz_intern(sfz_Dictionary *d, const char *name) {
     if (d->index.cap) {

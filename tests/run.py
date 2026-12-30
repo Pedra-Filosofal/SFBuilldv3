@@ -67,7 +67,8 @@ def fast_mode(base):
     events = [json.loads(row) for row in build(d, "--fast", "--json").stderr.splitlines()]
     assert not any(e["event"] == "accept" for e in events)
     assert events[-1]["event"] == "commit" and events[-1]["detail"] == "provisional"
-    assert "[fast] 2 reused, 0 executed" in build(d, "run", "--fast").stderr
+    out = build(d, "run", "--fast").stderr
+    assert "[fast] Up to date" in out and "2 reused, 0 executed" in out
     again = stats(d, "plan", "--fast")
     assert again["fast"] and again["reused"] == 2 and not again["pending"]
     assert "provisional output from --fast" in build(d, "why").stderr
@@ -86,7 +87,8 @@ def fast_mode(base):
     build(d, "certify", "--", "proof.sf3c")
     assert stats(d, "--fast")["reused"] == 2
     assert stats(d, "--fast", "rebuild")["started"] == 2
-    assert "[fast] 2 reused" in build(d, "watch", "--fast", "--rounds=1").stderr
+    idle = build(d, "watch", "--fast", "--rounds=3", "--interval-ms=1").stderr
+    assert idle.splitlines() == ["[sf3] Watching src every 1 ms [fast]"]
     assert stats(d, "verify")["started"] == 4
     assert stats(d)["reused"] == 2
 
@@ -129,13 +131,18 @@ def cli_feedback(base):
     assert err["event"] == "error" and err["code"] == 2 and "--driver" in err["detail"]
     assert not (d / ".sf-v3").exists()
     first = build(d, "--jobs", "2", "--cache")
-    assert not first.stdout and "[1/2] start" in first.stderr and "[2/2] start" in first.stderr
+    assert not first.stdout and "[1/2] CC   src/main.c" in first.stderr and "[2/2] LINK app" in first.stderr
     assert first.stderr.endswith("0 reused, 2 executed, 0 failed\n")
     for opts in (["--jobs=2"], ["-j2"], ["-j", "2"]):
-        assert build(d, *opts).stderr.strip() == "[sf3] 2 reused, 0 executed, 0 failed"
+        out = build(d, *opts).stderr
+        assert out.startswith("[sf3] Up to date in ") and out.endswith(" ms | 2 reused, 0 executed, 0 failed\n")
     assert not build(d, "-q").stderr
     detailed = build(d, "--stats").stderr
     assert "started" in detailed and "executed" not in detailed
+    events = [json.loads(line) for line in build(d, "rebuild", "--json", "-v", "--stats").stderr.splitlines()]
+    commands = [e["argv"] for e in events if e["event"] == "command"]
+    assert len(commands) == 2 and "{out}" not in str(commands) and "{dep}" not in str(commands)
+    assert events[-1]["elapsed_ms"] >= 0
     obj, app = map(json.loads, build(d, "targets").stdout.splitlines())
     plan = build(d, "plan", "--", obj)
     assert "[1/1] plan" in plan.stderr and "executed" not in plan.stderr
@@ -931,6 +938,7 @@ def differential(base):
 
 if __name__ == "__main__":
     run([sys.executable, "tools/amalgamate.py", "--check"], ROOT)
+    print(run([sys.executable, "tests/cli_ux.py", cc[0]], ROOT).stdout, end="")
     with tempfile.TemporaryDirectory(prefix="sf3-") as tmp:
         work = Path(tmp)
         run([*cc, *flags, ROOT / "tests/driver.c", "-o", work / "driver"], ROOT)

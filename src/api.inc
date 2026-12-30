@@ -13,6 +13,52 @@
 #define SF_BUILD_VERSION "3.0.0-alpha.6"
 /* Block-scoped C compound literal. Keep its enclosing block alive for the call. */
 #define SF_ARGS(...) ((const char *const[]){__VA_ARGS__, NULL})
+/* Zero-initialize, never copy a live owner. Addresses remain stable until
+   rewind or sf_arena_free. Zero-size requests return NULL.
+   As elsewhere in this library, exhaustion or size overflow is fatal. */
+typedef struct {
+    union sfz_Block *head;
+    size_t next_size;
+    uint64_t serial, top;
+} SF_Arena;
+/* Single-threaded, strictly LIFO. A mark belongs to one arena and can be
+   consumed once. Rewind invalidates every allocation since save. Never
+   rewind across a live consumer, including a growing SF_Cmd or a callback. */
+typedef struct {
+    SF_Arena *owner;
+    union sfz_Block *head, *next;
+    size_t used, next_size;
+    uint64_t id, previous;
+} SF_ArenaMark;
+SF_ArenaMark sf_arena_save(SF_Arena *arena);
+bool sf_arena_rewind(SF_Arena *arena, SF_ArenaMark mark);
+void *sf_arena_alloc(SF_Arena *arena, size_t bytes);
+void *sf_arena_calloc(SF_Arena *arena, size_t count, size_t width);
+char *sf_arena_strdup(SF_Arena *arena, const char *text);
+char *sf_arena_join(SF_Arena *arena, const char *directory, const char *leaf);
+/* Copies both the vector and its strings. */
+const char *const *sf_arena_args(SF_Arena *arena, const char *const *args);
+void sf_arena_free(SF_Arena *arena);
+#define SF_ARENA_ARGS(arena, ...) sf_arena_args((arena), SF_ARGS(__VA_ARGS__))
+#define SF_ARRAY(arena, type, n) ((type *)sf_arena_calloc((arena), (n), sizeof(type)))
+/* Growable NULL-terminated argv. Start with {0} and call sf_cmd_free, or
+   initialize .arena for arena lifetime. Strings are borrowed. Do not copy
+   a live builder. Take argv only after the last append (growth may move it). */
+typedef struct {
+    SF_Arena *arena;
+    const char **argv;
+    size_t count, capacity;
+} SF_Cmd;
+void sf_cmd_extend(SF_Cmd *cmd, const char *const *argv);
+#define sf_cmd_append(cmd, ...) sf_cmd_extend((cmd), SF_ARGS(__VA_ARGS__))
+void sf_cmd_free(SF_Cmd *cmd);
+/* Designated initializer fragments. Pass arrays, never pointers. */
+#define SF_COUNT_OF(a) (sizeof(a) / sizeof((a)[0]))
+#define SF_UNITS(a) .units = (a), .unit_count = SF_COUNT_OF(a)
+#define SF_TARGETS(a) .targets = (a), .count = SF_COUNT_OF(a)
+#define SF_CUSTOM_TASKS(a) .tasks = (a), .task_count = SF_COUNT_OF(a)
+#define SF_OUTPUTS(a) .outputs = (a), .output_count = SF_COUNT_OF(a)
+#define SF_PROJECTIONS(a) .projections = (a), .projection_count = SF_COUNT_OF(a)
 
 /* Pure semantics. All values are borrowed. A missing previous value means cold.
    Only a validated accepted record may serve as previous evidence. */
@@ -263,6 +309,8 @@ typedef struct {
     SF_ProvenanceVisitor provenance; /* SF_PLAN only. False aborts the query. */
     void *provenance_user;
     bool fast; /* Development only. Skip E1 and allow provisional reuse in build/rebuild/plan. */
+    /* Expanded task arguments, borrowed before dispatch. May contain secrets. */
+    void (*command)(void *user, size_t task, const char *const *argv);
 } SF_Request;
 typedef struct {
     SF_Result result;
@@ -318,6 +366,18 @@ SF_Report sf_native_build(const SF_Native *project, SF_Request request);
 typedef SF_Result (*SF_ConfigVisitor)(const SF_Config *config, void *user);
 SF_Result sf_native_visit(const SF_Native *project, SF_ConfigVisitor visitor, void *user);
 
+/* Optional CLI features. A recipe source opts into rebuilding the local
+   driver. Recipe flags are independent of application flags. */
+typedef struct {
+    const char *source, *compiler;
+    const char *const *flags, *const *inputs;
+    SF_Driver driver;
+} SF_Recipe;
+typedef struct {
+    const char *name;
+    const char *const *argv; /* {app} expands to the built executable */
+} SF_Test;
+#define SF_TESTS(a) .tests = (a), .test_count = SF_COUNT_OF(a)
 /* C project adapter. GNU, MSVC and clang-cl drivers. All libraries affecting the link
    belong in libraries, all extra include roots in includes. */
 typedef struct {
@@ -326,6 +386,10 @@ typedef struct {
     const char *const *environment;
     SF_Toolchain toolchain;
     SF_Exec execution;
+    const char *name; /* CLI alias for the final output, including profile variants */
+    SF_Recipe recipe;
+    const SF_Test *tests;
+    size_t test_count;
 } SF_Project;
 SF_Report sf_project(SF_Project project, SF_Request request);
 #ifdef SF_BUILD_CLI

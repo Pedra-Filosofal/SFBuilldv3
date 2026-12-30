@@ -50,9 +50,9 @@ int main(void) {
     assert(reader && fgetc(reader) == 'u' && !fclose(reader));
     assert(!remove("next"));
     assert(!remove("record"));
-    sfz_Arena arena = {0};
+    SF_Arena arena = {0};
     assert(!strcmp(sfz_variant(&arena, "bin/a.b.EXE", ".release"), "bin/a.b.release.EXE"));
-    sfz_release_arena(&arena);
+    sf_arena_free(&arena);
     puts("Windows record replacement, environment and profiles OK");
     return 0;
 }

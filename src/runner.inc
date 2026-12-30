@@ -45,7 +45,8 @@ static char *sfz_stage_product(const sfz_Product *o) {
 #endif
     return path;
 }
-static bool sfz_start(const SF_Context *ctx, const SF_ObsEpoch *e, sfz_Job *job) {
+static bool sfz_start(const SF_Context *ctx, const SF_ObsEpoch *e, sfz_Job *job,
+                      SF_Arena *scratch) {
     const SF_Task *t = ctx->cfg->tasks + job->task;
     const SF_Exec *x = &t->policy.execution;
     const SF_Distributed *d = ctx->request->distributed;
@@ -58,8 +59,11 @@ static bool sfz_start(const SF_Context *ctx, const SF_ObsEpoch *e, sfz_Job *job)
             return false;
     }
     size_t n = sfz_len(t->argv);
-    char **args = sf_priv_zero(n + 1, sizeof *args);
-    sfz_Arena storage = {0};
+    /* Retain the first small block across dispatches, even from an empty arena. */
+    if (!scratch->head)
+        sfz_alloc(scratch, 1, 1);
+    SF_ArenaMark mark = sf_arena_save(scratch);
+    char **args = SF_ARRAY(scratch, char *, n + 1);
     for (size_t i = 0; i < n; i++) {
         const char *arg = t->argv[i];
         size_t prefix = i ? sfz_prefix(t, arg) : 0;
@@ -71,9 +75,11 @@ static bool sfz_start(const SF_Context *ctx, const SF_ObsEpoch *e, sfz_Job *job)
         if (prefix) {
             char option[8] = {0};
             memcpy(option, arg, prefix);
-            args[i] = sfz_arena_string(&storage, option, args[i]);
+            args[i] = sfz_arena_string(scratch, option, args[i]);
         }
     }
+    if (ctx->request->command)
+        ctx->request->command(ctx->request->user, job->task, (const char *const *)args);
     bool ok = false;
     if (!host) {
         ok = sf_priv_spawn(args, SF_BUILD_PRIV_NO_STREAM, SF_BUILD_PRIV_NO_STREAM,
@@ -82,39 +88,26 @@ static bool sfz_start(const SF_Context *ctx, const SF_ObsEpoch *e, sfz_Job *job)
         char *cwd = d && d->workspace ? sfz_dup(d->workspace) : sf_cwd();
         if (cwd && *cwd == '/' && (job->ticket = sfz_ticket(ctx->guard))) {
             char *cmd = sfz_remote_script(cwd, job->ticket, args, e->epoch, e->creation_mask);
-            char *ssh[20];
-            size_t k = 0;
-            ssh[k++] = (char *)(d && d->ssh ? d->ssh : sfz_ssh(x));
-            if (d && d->ssh_config) {
-                ssh[k++] = "-F";
-                ssh[k++] = (char *)d->ssh_config;
-            }
-            ssh[k++] = "-n";
-            ssh[k++] = "-T";
-            ssh[k++] = "-oBatchMode=yes";
-            ssh[k++] = "-oStrictHostKeyChecking=yes";
-            ssh[k++] = "-oConnectTimeout=10";
-            ssh[k++] = "-oServerAliveInterval=10";
-            ssh[k++] = "-oServerAliveCountMax=3";
-            ssh[k++] = "-oClearAllForwardings=yes";
-            ssh[k++] = "-oForwardAgent=no";
-            ssh[k++] = "-oForwardX11=no";
-            ssh[k++] = "--";
-            ssh[k++] = (char *)host;
-            ssh[k++] = cmd;
-            ssh[k] = NULL;
+            SF_Cmd ssh = {.arena = scratch};
+            sf_cmd_append(&ssh, d && d->ssh ? d->ssh : sfz_ssh(x));
+            if (d && d->ssh_config)
+                sf_cmd_append(&ssh, "-F", d->ssh_config);
+            sf_cmd_append(&ssh, "-n", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+                          "-oConnectTimeout=10", "-oServerAliveInterval=10",
+                          "-oServerAliveCountMax=3", "-oClearAllForwardings=yes",
+                          "-oForwardAgent=no", "-oForwardX11=no", "--", host, cmd);
             sfz_emit(ctx->request, SF_EV_TICKET, job->task, job->ticket, host, 0);
-            ok = sf_process_start(&(SF_Command){.argv = ssh}, &job->p);
+            SF_Command launch = sf_cmd_command(&ssh);
+            ok = sf_process_start(&launch, &job->p);
             if (!ok) {
                 sfz_remove(job->ticket);
-                sfz_error(ctx->request, SF_DIAG_REMOTE, job->task, ssh[0],
+                sfz_error(ctx->request, SF_DIAG_REMOTE, job->task, ssh.argv[0],
                           "cannot launch SSH client");
             }
             free(cmd);
         }
         free(cwd);
     }
-    sfz_release_arena(&storage);
-    free(args);
-    return ok;
+    /* Both spawn paths consumed argv. Job-owned stages and tickets outlive it. */
+    return sf_arena_rewind(scratch, mark) && ok;
 }

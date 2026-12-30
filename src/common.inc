@@ -1,11 +1,5 @@
 #include <stdarg.h>
 #define SFZ_MAX 1000000u
-static size_t sfz_len(const char *const *v) {
-    size_t n = 0;
-    while (v && v[n])
-        n++;
-    return n;
-}
 static bool sfz_nonempty(const char *s) {
     return s && *s;
 }
@@ -64,9 +58,6 @@ static SF_Digest sfz_end(sf_priv_Hash *h) {
 }
 static void sfz_digest(sf_priv_Hash *h, SF_Digest d) {
     sf_priv_hash_add(h, d.bytes, sizeof d.bytes);
-}
-static char *sfz_join(sfz_Arena *a, const char *base, const char *leaf) {
-    return sfz_arena_string(a, sfz_arena_string(a, base, "/"), leaf);
 }
 /* Open-addressing table. Keys are borrowed. Index zero is a valid result. */
 typedef struct {

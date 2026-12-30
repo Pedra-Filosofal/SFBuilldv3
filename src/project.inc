@@ -6,13 +6,13 @@ static const char *sfz_default_output(void) {
 #endif
 }
 static bool sfz_project_init(sfz_Project *p, SF_Project pr, const SF_Request *r) {
-    sfz_Arena *a = &p->storage;
+    SF_Arena *a = &p->storage;
     if (!pr.sources)
         pr.sources = "src";
     if (!pr.output)
         pr.output = sfz_default_output();
     if (!pr.state)
-        pr.state = sfz_join(a, ".sf-v3", pr.output);
+        pr.state = sf_arena_join(a, ".sf-v3", pr.output);
     if (!sfz_path(pr.output))
         return sfz_declaration(r, SIZE_MAX, pr.output,
                                "output expected a canonical relative path, got %.120s",
@@ -62,7 +62,7 @@ static bool sfz_project_init(sfz_Project *p, SF_Project pr, const SF_Request *r)
             const char *relative = s + strlen(pr.sources) + 1;
             units[i] = (SF_Unit){
                 .source = s,
-                .object = sfz_arena_string(a, sfz_join(a, objects, relative),
+                .object = sfz_arena_string(a, sf_arena_join(a, objects, relative),
                                            pr.toolchain.driver == SF_DRIVER_GNU ? ".o" : ".obj")};
         }
     }

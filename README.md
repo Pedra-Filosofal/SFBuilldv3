@@ -35,7 +35,22 @@ gcc -std=c11 -O2 -I../../dist build.c -o build.exe
 .\build.exe
 ```
 
-A primeira execução deve exibir `Olá, SFBuild V3!`. A segunda deve informar `[sf3] 3 reused, 0 executed, 0 failed`.
+A primeira execução deve exibir `Olá, SFBuild V3!`. Na segunda, procure `Up to date` e `3 reused, 0 executed, 0 failed`. O tempo em milissegundos varia por máquina.
+
+## Criar um projeto
+
+Em um diretório novo, copie [sf_build_v3.h](dist/sf_build_v3.h) e [sf.c](tools/sf.c). Com GCC ou Clang, execute os comandos abaixo. No PowerShell com MinGW, use `gcc` em lugar de `cc` e acrescente `.exe` aos nomes dos executáveis.
+
+```sh
+cc -std=c11 sf.c -o sf
+./sf init
+cc -std=c11 build.c -o build
+./build doctor
+./build test --compdb
+./build watch --fast
+```
+
+`init` cria `src/main.c` e uma receita que se recompila quando `build.c` ou o header fica mais recente que o executável. Se um dos dois arquivos de destino já existir, o comando preserva ambos. Veja [receitas, testes e arena](docs/receitas.md#receita-do-projeto).
 
 ## Usar em outro projeto
 
@@ -63,11 +78,15 @@ Compile a receita com `cc -std=c11 -O2 build.c -o build`. Declare `SF_BUILD_IMPL
 | Comando | Efeito |
 |---|---|
 | `build`, `build -- produto` | Constrói tudo ou o fechamento dos produtores do alvo |
+| `build -- src/main.c` | Compila apenas o objeto dessa fonte. Para o executável, use o caminho ou o alias definido em `SF_Project.name` |
+| `help why`, `why --help` | Mostram a sintaxe e o uso do comando |
+| `doctor` | Confere fontes, caminhos das ferramentas, grafo, histórico e pendências remotas sem compilar |
+| `test [-k]` | Constrói o programa e roda os testes declarados. Com `-k`, continua após uma falha |
 | `build --fast` | Pula a segunda leitura de validação e grava produtos provisórios para desenvolvimento |
 | `distributed --worker=local,2 --executor-id=dev-v1` | Usa um pool. Acrescente `--worker=builder,4` para um alias SSH com quatro slots |
 | `recover` | Lista tickets pendentes em JSON Lines. Veja [recuperação remota](docs/receitas.md#recuperação-remota) antes de liberar o estado |
-| `plan` | Prevê as ações sem iniciar processos ou escrever estado. Um consumidor pendente pode vir a ser reutilizado |
-| `why -- app` | Explica as decisões para o alvo e os seus produtores. Com `--json`, emite eventos estruturados em stderr |
+| `plan` | Prevê as ações sem executar tarefas do projeto. Um consumidor pendente pode vir a ser reutilizado |
+| `why -- app` | Mostra causas e dependências pendentes. Use `-v` para ver acertos ou `--json` para obter os eventos estruturados em stderr |
 | `provenance -- app` | Escreve em stdout uma linha JSON por produto, com origem, entradas e comparação entre histórico e observação atual |
 | `certify -- app.sf3c` | Emite um certificado do grafo completo quando todas as tarefas podem ser reutilizadas |
 | `check-certificate -- app.sf3c` | Confere o certificado e o workspace, mesmo sem histórico. Retorna 3 se as condições de reuso não forem satisfeitas |
@@ -75,8 +94,9 @@ Compile a receita com `cc -std=c11 -O2 build.c -o build`. Declare `SF_BUILD_IMPL
 | `verify` | Força duas execuções com o mesmo lock e compara ações e produtos. Só a segunda pode publicar o histórico |
 | `clean` | Valida todo o inventário antes de remover produtos e histórico. Preserva cache, lock e diretórios auxiliares |
 | `run -- args...` | Compila e encaminha argumentos e código de retorno |
-| `watch --interval-ms=500 --rounds=3` | Executa três rodadas. Omitir `--rounds` mantém a observação ativa |
+| `watch --interval-ms=500 --rounds=3` | Executa três rodadas. Rodadas ociosas ficam silenciosas por padrão. Omita `--rounds` para observar continuamente |
 | `targets`, `compdb` | Emitem os caminhos ou a base de comandos de compilação |
+| `build --compdb` | Mantém `compile_commands.json` para o clangd e outras ferramentas. Também funciona com `rebuild`, `run`, `watch` e `test` |
 | `graph`, `impact -- caminho`, `consumers -- caminho` | Emitem JSON Lines. Uma descoberta ainda sem evidência válida gera impacto possível |
 
 O perfil padrão usa `.sf-v3/app` para o estado em Linux e `.sf-v3/app.obj` para os objetos. Os perfis `debug`, `release`, `size` e `sanitize` têm caminhos próprios. O plano e as consultas leem um snapshot sem lock e pressupõem estabilidade durante a consulta.
@@ -106,7 +126,7 @@ Combinar `--fast` com `--cache`, cache compartilhado, `verify`, `certify` ou `ch
 
 O indicador `[k/n]` conta decisões na ordem do escalonador. O total inclui os produtores dos alvos solicitados. Uma tarefa com várias saídas conta uma vez. O reuso avança o contador mesmo quando sua linha está oculta. Use `--explain` para ver essas decisões. Cada rodada de `watch` e cada passagem de `verify` reinicia o progresso.
 
-O resumo do build vai para `stderr`. `executed` conta os comandos iniciados, inclusive os que falharam. `restored` aparece quando o motor recupera produtos do cache. `--stats` substitui o resumo pelas métricas detalhadas. `-q` oculta o progresso e o resumo padrão, preservando avisos e erros.
+O resumo em `stderr` inclui o tempo da rodada de build, sem o tempo dos testes ou do programa. `executed` conta os comandos iniciados, inclusive os que falharam. `restored` aparece quando o motor recupera produtos do cache. `--stats` substitui o resumo pelas métricas detalhadas e inclui `elapsed_ms` no JSON. `-q` oculta o progresso e o resumo padrão, preservando avisos e erros. `-v` ou `--verbose` mostra os argumentos expandidos. Eles podem conter segredos.
 
 Com `--json`, os eventos incluem `total`. Os eventos `plan`, `start`, `reuse` e `restore` de uma tarefa também incluem `current`. Erros de uso retornam código 2 e indicam a opção ou combinação recusada. Ferramentas externas também podem escrever em `stderr`. Para receber apenas eventos do motor, use [SF_Observer](docs/receitas.md#diagnósticos-na-api-c).
 
