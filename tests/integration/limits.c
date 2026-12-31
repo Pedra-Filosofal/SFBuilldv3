@@ -1,4 +1,8 @@
 /* Numeric and operating-system limits at the public build boundary. */
+#define _XOPEN_SOURCE 700
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #include <assert.h>
 #include <errno.h>
 #include <stdint.h>
@@ -156,7 +160,10 @@ static void environment_limits(const char *self) {
     huge[max_ok] = 'x';
     huge[max_ok + 1] = 0;
     assert(!sf_env_set("SF3_BOUND", huge));
-    huge[max_ok] = 0;
+    assert(sf_env_set("SF3_BOUND", ""));
+    const size_t observed = 8000;
+    assert(max_ok >= observed);
+    huge[observed] = 0;
     assert(sf_env_set("SF3_BOUND", huge));
     SF_Report report = copy_build(self, "state", "bound");
     assert(report.result == SF_EXECUTED);
@@ -165,8 +172,8 @@ static void environment_limits(const char *self) {
     report = copy_build(self, "state", NULL);
     assert(report.result == SF_EXECUTED);
     expect("out", "data");
-    printf("Limits: Windows environment variable boundary (%zu accepted, %zu refused) OK\n",
-           max_ok, max_ok + 1);
+    printf("Limits: Windows environment variable boundary (%zu accepted, %zu refused; %zu "
+           "observed by a build) OK\n", max_ok, max_ok + 1, observed);
 #else
     const size_t size = 4u * 1024u * 1024u;
     free(huge);

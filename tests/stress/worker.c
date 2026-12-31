@@ -146,7 +146,6 @@ int main(int argc, char **argv) {
                 if (leaf)
                     return leaf;
 #else
-                char *args[] = {argv[0], "leaf", NULL};
                 pid_t child = fork();
                 if (child < 0)
                     return 91;
