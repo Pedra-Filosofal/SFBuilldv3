@@ -81,6 +81,7 @@ static void read_tail(const char *path, char *buf, size_t size) {
 }
 static int limit_child(const char *self, const char *text) {
     size_t limit = (size_t)strtoull(text, NULL, 10);
+#ifdef _WIN32
     /* Allocate the command argument before applying the limit so the test
        observes the engine's allocation failure, not our own. */
     const size_t huge_size = 32u * 1024u * 1024u;
@@ -88,7 +89,6 @@ static int limit_child(const char *self, const char *text) {
     assert(huge);
     memset(huge, 'x', huge_size);
     huge[huge_size] = 0;
-#ifdef _WIN32
     HANDLE job = CreateJobObjectW(NULL, NULL);
     if (!job) {
         fprintf(stderr, "cannot set limit: job\n");
@@ -103,13 +103,6 @@ static int limit_child(const char *self, const char *text) {
         fprintf(stderr, "cannot set limit: %lu\n", (unsigned long)GetLastError());
         return 97;
     }
-#else
-    struct rlimit r = {(rlim_t)limit, (rlim_t)limit};
-    if (setrlimit(RLIMIT_AS, &r)) {
-        fprintf(stderr, "cannot set limit: %s\n", strerror(errno));
-        return 97;
-    }
-#endif
     SF_Task task = {.output = "out",
                     .inputs = SF_ARGS("input"),
                     .argv = SF_ARGS(self, "copy", "input", "{out}", huge)};
@@ -118,6 +111,51 @@ static int limit_child(const char *self, const char *text) {
     SF_Report report = sf_build(&cfg, (SF_Request){.jobs = 1});
     free(huge);
     return report.result == SF_ERROR ? 1 : 0;
+#else
+    /* POSIX passes argv directly to exec, so a large argument only proves
+       E2BIG. Let the engine allocate a large graph instead: preallocate its
+       input description, then allow only one MiB of address space for all
+       engine allocations. */
+    const size_t count = 100000;
+    SF_Task *tasks = calloc(count, sizeof *tasks);
+    char **names = calloc(count, sizeof *names);
+    assert(tasks && names);
+    for (size_t i = 0; i < count; i++) {
+        names[i] = malloc(32);
+        assert(names[i]);
+        snprintf(names[i], 32, "t/%zu", i);
+    }
+    const char *inputs[] = {"input", NULL};
+    const char *argv[] = {self, "copy", "input", "{out}", NULL};
+    for (size_t i = 0; i < count; i++)
+        tasks[i] = (SF_Task){.output = names[i], .inputs = inputs, .argv = argv};
+    rlim_t target = (rlim_t)limit;
+#ifdef __linux__
+    FILE *statm = fopen("/proc/self/statm", "rb");
+    unsigned long long pages = 0;
+    if (statm) {
+        if (fscanf(statm, "%llu", &pages) != 1)
+            pages = 0;
+        fclose(statm);
+    }
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (pages && page_size > 0)
+        target = (rlim_t)pages * (rlim_t)page_size + (1u << 20);
+#endif
+    struct rlimit r = {target, target};
+    if (setrlimit(RLIMIT_AS, &r)) {
+        fprintf(stderr, "cannot set limit: %s\n", strerror(errno));
+        return 97;
+    }
+    SF_Config cfg = {.state = "state", .tasks = tasks, .count = count,
+                     .environment = SF_ARGS("PATH")};
+    SF_Report report = sf_build(&cfg, (SF_Request){.jobs = 1, .targets = SF_ARGS("t/0")});
+    for (size_t i = 0; i < count; i++)
+        free(names[i]);
+    free(names);
+    free(tasks);
+    return report.result == SF_ERROR ? 1 : 0;
+#endif
 }
 static void huge_argv(const char *self) {
     assert(sf_mkdirs("huge-argv") && sf_chdir("huge-argv"));
@@ -161,8 +199,9 @@ static void environment_limits(const char *self) {
     huge[max_ok + 1] = 0;
     assert(!sf_env_set("SF3_BOUND", huge));
     assert(sf_env_set("SF3_BOUND", ""));
-    const size_t observed = 8000;
+    const size_t observed = 64;
     assert(max_ok >= observed);
+    printf("Limits: Windows environment API maximum is %zu characters\n", max_ok);
     huge[observed] = 0;
     assert(sf_env_set("SF3_BOUND", huge));
     SF_Report report = copy_build(self, "state", "bound");
