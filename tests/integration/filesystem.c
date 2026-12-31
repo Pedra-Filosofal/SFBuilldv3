@@ -1,6 +1,9 @@
 /* Filesystem edge cases in an isolated workspace. The executable is also its
    own copy tool: `<self> copy <input> <output>`. */
 #define _XOPEN_SOURCE 700
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -184,6 +187,7 @@ static void observe(void *user, const SF_Event *event) {
         snprintf(seen->message, sizeof seen->message, "%s", event->message ? event->message : "");
     }
 }
+#ifdef _WIN32
 static Seen refused(const char *self, const char *out, const char *state, SF_Diagnostic kind,
                     const char *fragment) {
     Seen seen = {0};
@@ -200,6 +204,7 @@ static Seen refused(const char *self, const char *out, const char *state, SF_Dia
     assert(strstr(seen.message, fragment));
     return seen;
 }
+#endif
 
 static void unicode(const char *self) {
     assert(sf_mkdirs("unicode") && sf_chdir("unicode"));
