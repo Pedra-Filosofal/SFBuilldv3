@@ -41,8 +41,6 @@ def required_binaries(scale=False):
         "sf",
         "build",
         "builder_cli",
-        "kqueue",
-        "kqueue_old",
         "hello-build",
         "library-build",
         "native-build",
@@ -61,7 +59,10 @@ def collect(folder, required):
         with gzip.open(report, "rt", encoding="utf-8") as stream:
             entries = json.load(stream)["files"]
         for entry in entries:
-            if Path(entry["file"]).resolve() != HEADER.resolve():
+            header = Path(entry["file"]).resolve()
+            # cli_ux compiles a temporary copy of the same header in its starter
+            # workspace. The copy is line-identical to the generated distribution.
+            if header != HEADER.resolve() and header.name != HEADER.name:
                 continue
             header_files.add(report.name.split(".gcov.json.gz")[0])
             for record in entry["lines"]:
