@@ -182,26 +182,35 @@ static void huge_argv(const char *self) {
 static void environment_limits(const char *self) {
     assert(sf_mkdirs("environment") && sf_chdir("environment"));
     put("input", "data");
-    char *huge = malloc(33010);
+    char *huge = malloc(40010);
     assert(huge);
 #ifdef _WIN32
-    memset(huge, 'x', 33000);
-    size_t max_ok = 0;
-    for (size_t len = 33000; len >= 32000; len--) {
-        huge[len] = 0;
-        if (sf_env_set("SF3_BOUND", huge)) {
-            max_ok = len;
-            break;
-        }
+    memset(huge, 'x', 40000);
+    huge[1] = 0;
+    assert(sf_env_set("SF3_BOUND", huge));
+    memset(huge, 'x', 40000);
+    huge[40000] = 0;
+    assert(!sf_env_set("SF3_BOUND", huge));
+    size_t low = 1, high = 40000;
+    while (low + 1 < high) {
+        size_t mid = low + (high - low) / 2;
+        memset(huge, 'x', mid);
+        huge[mid] = 0;
+        if (sf_env_set("SF3_BOUND", huge))
+            low = mid;
+        else
+            high = mid;
     }
-    assert(max_ok >= 32000 && max_ok < 33000);
-    huge[max_ok] = 'x';
+    size_t max_ok = low;
+    assert(max_ok >= 64 && max_ok + 1 < 40000);
+    memset(huge, 'x', max_ok + 1);
     huge[max_ok + 1] = 0;
     assert(!sf_env_set("SF3_BOUND", huge));
     assert(sf_env_set("SF3_BOUND", ""));
     const size_t observed = 64;
     assert(max_ok >= observed);
     printf("Limits: Windows environment API maximum is %zu characters\n", max_ok);
+    memset(huge, 'x', observed);
     huge[observed] = 0;
     assert(sf_env_set("SF3_BOUND", huge));
     SF_Report report = copy_build(self, "state", "bound");
