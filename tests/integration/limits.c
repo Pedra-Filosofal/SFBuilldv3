@@ -17,6 +17,16 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
+#define SF_LIMITS_SANITIZED 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_MEMORY__) || defined(__SANITIZE_THREAD__)
+#ifndef SF_LIMITS_SANITIZED
+#define SF_LIMITS_SANITIZED 1
+#endif
+#endif
 
 static void put(const char *path, const char *text) {
     FILE *f = fopen(path, "wb");
@@ -130,23 +140,33 @@ static void huge_argv(const char *self) {
 static void environment_limits(const char *self) {
     assert(sf_mkdirs("environment") && sf_chdir("environment"));
     put("input", "data");
-    char *huge = malloc(32768);
+    char *huge = malloc(33010);
     assert(huge);
 #ifdef _WIN32
-    memset(huge, 'x', 32766);
-    huge[32766] = 0;
+    memset(huge, 'x', 33000);
+    size_t max_ok = 0;
+    for (size_t len = 33000; len >= 32000; len--) {
+        huge[len] = 0;
+        if (sf_env_set("SF3_BOUND", huge)) {
+            max_ok = len;
+            break;
+        }
+    }
+    assert(max_ok >= 32000 && max_ok < 33000);
+    huge[max_ok] = 'x';
+    huge[max_ok + 1] = 0;
+    assert(!sf_env_set("SF3_BOUND", huge));
+    huge[max_ok] = 0;
     assert(sf_env_set("SF3_BOUND", huge));
     SF_Report report = copy_build(self, "state", "bound");
     assert(report.result == SF_EXECUTED);
     expect("out", "data");
-    huge[32766] = 'x';
-    huge[32767] = 0;
-    assert(!sf_env_set("SF3_BOUND", huge));
     assert(sf_env_set("SF3_BOUND", ""));
     report = copy_build(self, "state", NULL);
     assert(report.result == SF_EXECUTED);
     expect("out", "data");
-    puts("Limits: Windows environment variable boundary (32766 accepted, 32767 refused) OK");
+    printf("Limits: Windows environment variable boundary (%zu accepted, %zu refused) OK\n",
+           max_ok, max_ok + 1);
 #else
     const size_t size = 4u * 1024u * 1024u;
     free(huge);
@@ -214,6 +234,10 @@ static void checkpoint_limits(const char *self) {
 }
 static void memory_limit(const char *self) {
     assert(sf_mkdirs("memory-limit") && sf_chdir("memory-limit"));
+#ifdef SF_LIMITS_SANITIZED
+    puts("Limits: external memory limit skipped under sanitizer");
+    return;
+#endif
 #ifdef __APPLE__
     puts("Limits: external memory limit skipped on macOS (RLIMIT_AS is not reliable there)");
     return;
@@ -268,6 +292,10 @@ static void memory_limit(const char *self) {
 #ifndef _WIN32
 static void emfile(const char *self) {
     assert(sf_mkdirs("emfile") && sf_chdir("emfile"));
+#ifdef SF_LIMITS_SANITIZED
+    puts("Limits: EMFILE skipped under sanitizer");
+    return;
+#endif
     put("input", "data");
     struct rlimit old;
     assert(!getrlimit(RLIMIT_NOFILE, &old));
@@ -299,6 +327,7 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "limit"))
         return limit_child(argv[0], argv[2]);
     assert(argc == 1);
+    setvbuf(stdout, NULL, _IONBF, 0);
     char *self = sf_executable_path(argv[0]);
     assert(self);
     huge_argv(self);

@@ -378,13 +378,22 @@ static void hardlinks(const char *self) {
     expect("out", "two");
     assert(!link("out", "keep"));
     put("src", "three");
+    SF_Report report = sf_build(&cfg, request);
+    assert(report.result == SF_ERROR);
+    expect("out", "two");
+    expect("keep", "two");
+    assert(!remove("keep"));
     assert(sf_build(&cfg, request).result == SF_EXECUTED);
     expect("out", "three");
-    expect("keep", "two");
+    assert(!link("out", "keep"));
     request.mode = SF_CLEAN;
+    report = sf_build(&cfg, request);
+    assert(report.result == SF_ERROR && path_exists("out") && path_exists("keep"));
+    assert(!remove("keep"));
     assert(sf_build(&cfg, request).result == SF_EXECUTED);
-    assert(!path_exists("out") && path_exists("keep"));
-    puts("Filesystem: hardlink inputs rebuild and clean leaves external links intact OK");
+    assert(!path_exists("out"));
+    puts("Filesystem: hardlink inputs rebuild; an external product link changes observed identity "
+         "and blocks build/clean until unlinked OK");
 }
 
 static void readonly_dir(const char *self) {
