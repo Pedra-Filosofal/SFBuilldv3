@@ -297,7 +297,9 @@ def starter_examples(base):
         if name == "library":
             shutil.copytree(example / "include", d / "include")
         driver = name + "-build"
-        run([*cc, *flags, example / "build.c", "-o", d / driver], d)
+        source = d / (driver + ".c")
+        shutil.copyfile(example / "build.c", source)
+        run([*cc, *flags, source, "-o", d / driver], d)
         env = {**os.environ, "CC": "gcc"}
         if name == "hello":
             assert run(["./" + driver, "test", "--list"], d, env=env).stdout.splitlines() == [
@@ -320,7 +322,9 @@ def native_example(base):
     d = base / "native-example"
     shutil.copytree(ROOT / "examples" / "native" / "src", d / "src")
     driver = "native-build"
-    run([*cc, *flags, ROOT / "examples/native/build.c", "-o", d / driver], d)
+    source = d / (driver + ".c")
+    shutil.copyfile(ROOT / "examples" / "native" / "build.c", source)
+    run([*cc, *flags, source, "-o", d / driver], d)
     env = {**os.environ, "CC": "gcc"}
     for number, starts in [(42, 5), (42, 0), (37, 4)]:
         (d / "src/number.txt").write_text(f"{number}\n")
@@ -1008,8 +1012,11 @@ if __name__ == "__main__":
             print(run([binary], stage).stdout, end="")
             if source.stem in {"outputs", "shared_cache", "publication"}:
                 assert not list(stage.rglob("*.sf-tmp.*"))
-        for name, opts in [("kqueue", []), ("kqueue-old", ["-DOLD_UDATA"])]:
-            run([*cc, *flags, *opts, ROOT/"tests/platform/kqueue_sim.c", "-o", work/name], ROOT)
+        for name, opts, source_name in [("kqueue", [], "kqueue_sim"),
+                                        ("kqueue-old", ["-DOLD_UDATA"], "kqueue_sim_old")]:
+            source = work / (source_name + ".c")
+            shutil.copyfile(ROOT / "tests/platform/kqueue_sim.c", source)
+            run([*cc, *flags, *opts, source, "-o", work/name], ROOT)
             print(run([work/name], work).stdout, end="")
         cli_feedback(work)
         fast_mode(work)

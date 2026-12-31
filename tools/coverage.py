@@ -38,13 +38,13 @@ def sources():
 def required_binaries(scale=False):
     names = {
         "driver",
-        "bootstrap",
+        "sf",
         "build",
         "builder_cli",
-        "kqueue",
-        "kqueue-old",
-        "build-hello",
-        "build-library",
+        "kqueue_sim",
+        "kqueue_sim_old",
+        "hello-build",
+        "library-build",
         "native-build",
     }
     names.update(path.stem for path in (ROOT / "tests/integration").glob("*.c"))
