@@ -1012,11 +1012,12 @@ if __name__ == "__main__":
             print(run([binary], stage).stdout, end="")
             if source.stem in {"outputs", "shared_cache", "publication"}:
                 assert not list(stage.rglob("*.sf-tmp.*"))
-        for name, opts, source_name in [("kqueue", [], "kqueue_sim"),
-                                        ("kqueue-old", ["-DOLD_UDATA"], "kqueue_sim_old")]:
-            source = work / (source_name + ".c")
-            shutil.copyfile(ROOT / "tests/platform/kqueue_sim.c", source)
-            run([*cc, *flags, *opts, source, "-o", work/name], ROOT)
+        coverage = any(flag in ("--coverage", "-fprofile-arcs") for flag in cc)
+        for name, dumpbase, opts in [("kqueue", "kqueue", []),
+                                     ("kqueue-old", "kqueue_old", ["-DOLD_UDATA"])]:
+            unique = ["-dumpbase", dumpbase] if coverage else []
+            run([*cc, *flags, *opts, *unique, ROOT/"tests/platform/kqueue_sim.c",
+                 "-o", work/name], ROOT)
             print(run([work/name], work).stdout, end="")
         cli_feedback(work)
         fast_mode(work)
