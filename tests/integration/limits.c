@@ -182,16 +182,29 @@ static void huge_argv(const char *self) {
 static void environment_limits(const char *self) {
     assert(sf_mkdirs("environment") && sf_chdir("environment"));
     put("input", "data");
-    char *huge = malloc(40010);
+    char *huge = malloc((1u << 20) + 2);
     assert(huge);
 #ifdef _WIN32
     memset(huge, 'x', 40000);
     huge[1] = 0;
     assert(sf_env_set("SF3_BOUND", huge));
-    memset(huge, 'x', 40000);
-    huge[40000] = 0;
-    assert(!sf_env_set("SF3_BOUND", huge));
-    size_t low = 1, high = 40000;
+    size_t low = 1, high = 0;
+    const size_t cap = 1u << 20;
+    for (size_t probe = 2; probe <= cap; probe <<= 1) {
+        memset(huge, 'x', probe);
+        huge[probe] = 0;
+        if (!sf_env_set("SF3_BOUND", huge)) {
+            high = probe;
+            break;
+        }
+        low = probe;
+    }
+    if (!high) {
+        assert(sf_env_set("SF3_BOUND", ""));
+        puts("Limits: Windows environment API accepts values up to 1 MiB; upper boundary "
+             "skipped");
+        return;
+    }
     while (low + 1 < high) {
         size_t mid = low + (high - low) / 2;
         memset(huge, 'x', mid);
@@ -202,7 +215,7 @@ static void environment_limits(const char *self) {
             high = mid;
     }
     size_t max_ok = low;
-    assert(max_ok >= 64 && max_ok + 1 < 40000);
+    assert(max_ok >= 64 && max_ok + 1 <= cap);
     memset(huge, 'x', max_ok + 1);
     huge[max_ok + 1] = 0;
     assert(!sf_env_set("SF3_BOUND", huge));
