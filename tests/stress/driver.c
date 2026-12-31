@@ -131,13 +131,21 @@ int main(int argc, char **argv) {
     SF_Task conflict[] = {{.output = "out/conflict",
                            .inputs = SF_ARGS("src/seed"),
                            .argv = SF_ARGS(worker, "hidden", "{out}")}};
+    SF_Task extended[SF_COUNT_OF(normal) + 1];
+    memcpy(extended, normal, sizeof normal);
+    extended[SF_COUNT_OF(normal)] =
+        (SF_Task){.output = "out/extra",
+                  .inputs = SF_ARGS("src/left"),
+                  .argv = SF_ARGS(worker, "X", "{out}", "src/left")};
     const char *workload = argc > 15 ? argv[15] : "";
     bool kind_set = !strcmp(workload, "kinds");
     bool conflict_set = !strcmp(workload, "conflict");
-    SF_Task *tasks = kind_set ? kinds : conflict_set ? conflict : normal;
+    bool extend_set = !strcmp(workload, "extend");
+    SF_Task *tasks = kind_set ? kinds : conflict_set ? conflict : extend_set ? extended : normal;
     size_t count = kind_set ? SF_COUNT_OF(kinds)
                             : conflict_set ? SF_COUNT_OF(conflict)
-                                           : SF_COUNT_OF(normal);
+                            : extend_set  ? SF_COUNT_OF(extended)
+                                          : SF_COUNT_OF(normal);
     const char *empty[] = {NULL};
     SF_Config c = {.state = "db",
                    .tasks = tasks,

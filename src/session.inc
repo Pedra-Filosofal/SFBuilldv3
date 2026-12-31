@@ -115,7 +115,8 @@ static bool sfz_clean_history(const SF_Context *c, const char *path) {
     }
     return sfz_remove(path);
 }
-static bool sfz_run_rounds(const SF_Context *ctx, const char *path, size_t cap, SF_Report *rep) {
+static bool sfz_run_rounds(const SF_Context *ctx, const char *path, size_t cap, SF_Report *rep,
+                           bool *rollback_clean) {
     const SF_Request *r = ctx->request;
     const SF_Config *cfg = ctx->cfg;
     const sfz_Graph *g = ctx->graph;
@@ -126,6 +127,7 @@ static bool sfz_run_rounds(const SF_Context *ctx, const char *path, size_t cap, 
     bool inspect = r->mode == SF_GRAPH || r->mode == SF_IMPACT || r->mode == SF_CONSUMERS;
     bool readonly = inspect || r->mode == SF_PLAN;
     bool ok = true;
+    bool rollback = true;
     for (size_t k = 0; ok && k < count; k++) {
         SF_Execution *x = rounds + k;
         sfz_execution_init(x, ctx, cap);
@@ -194,9 +196,14 @@ static bool sfz_run_rounds(const SF_Context *ctx, const char *path, size_t cap, 
         SF_Execution *x = rounds + k - 1;
         if (!x->rows)
             continue;
-        sfz_settle(ctx, x->undo, ok);
+        if (!sfz_settle(ctx, x->undo, ok))
+            rollback = false;
         sfz_execution_free(x, cfg->count);
     }
+    if (rollback_clean)
+        *rollback_clean = rollback;
+    if (!rollback)
+        ok = false;
     if (ok)
         rep->result = rep->pending ? SF_PENDING : changed ? SF_EXECUTED : SF_REUSED;
     return ok;
@@ -399,9 +406,14 @@ static SF_Report sfz_session(const SF_Config *cfg, SF_Request request, const SF_
             sfz_claims_clear(cfg->state);
         }
     } else {
-        bool ok = sfz_run_rounds(&ctx, path, cap, &rep);
-        if (ok && !read)
-            sfz_claims_clear(cfg->state);
+        bool rollback = true;
+        bool ok = sfz_run_rounds(&ctx, path, cap, &rep, &rollback);
+        if (!read) {
+            if (ok)
+                sfz_claims_finish(cfg->state, &claims, &history, &graph);
+            else if (rollback && sfz_fenced(ctx.guard))
+                sfz_claims_restore(cfg->state, &claims);
+        }
     }
     if (certifying && rep.result == SF_REUSED) {
         if (sfz_cancelled(r) || !sfz_fenced(ctx.guard)) {

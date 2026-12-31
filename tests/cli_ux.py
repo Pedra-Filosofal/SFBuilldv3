@@ -1,8 +1,10 @@
 """Exercise the public starter workspace and its self-rebuilding driver."""
+from hashlib import blake2b
 import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -29,17 +31,42 @@ def check(work, cc):
             cmd = [*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I.", src, "-o", exe.name]
         sp.run(cmd, cwd=work, check=True, timeout=120)
 
-    def run(*args, code=0):
-        p = sp.run([exe, *args], cwd=work, env=dict(os.environ, CC=compiler), text=True,
+    def compile_into(directory, src, name):
+        out = directory / (name + suffix)
+        if cl:
+            cmd = [*cc, "/nologo", "/std:c11", "/utf-8", "/D_CRT_SECURE_NO_WARNINGS", "/I",
+                   str(directory), str(src), "/Fe" + str(out)]
+        else:
+            cmd = [*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(directory),
+                   str(src), "-o", str(out)]
+        sp.run(cmd, cwd=directory, check=True, timeout=120)
+        return out
+
+    def run(*args, code=0, env=None):
+        child_env = dict(os.environ, CC=compiler)
+        if env:
+            child_env.update(env)
+        p = sp.run([exe, *args], cwd=work, env=child_env, text=True,
                    capture_output=True, timeout=90)
         assert p.returncode == code, (args, p.returncode, p.stdout, p.stderr)
         return p
+
+    def stats(proc):
+        events = [json.loads(line) for line in proc.stderr.splitlines()
+                  if line.startswith('{"schema":3,')]
+        assert events and events[-1]["event"] == "stats", (proc.stdout, proc.stderr)
+        return events[-1]
 
     compile_driver(ROOT / "tools/sf.c", "bootstrap")
     run("init")
     starter = recipe.read_text()
     run("init", code=1)
     assert recipe.read_text() == starter
+    assert run("init", "--jobs=2", code=2).stderr
+    assert run("init", "--cache", code=2).stderr
+    for option in ("--ssh=", "--ssh-config=", "--workspace="):
+        error = run("build", "--worker=local,1", "--executor-id=dev", option, code=2)
+        assert "expected a nonempty option value" in error.stderr, error.stderr
     assert run("why", "--help").stdout == run("help", "why").stdout
     assert "Try 'build'" in run("buid", code=2).stderr
     assert "SF_TESTS" in run("test", code=2).stderr
@@ -83,6 +110,28 @@ def check(work, cc):
     assert run("app").stderr.endswith("2 reused, 0 executed, 0 failed\n")
     assert "Hello, SFBuild!" in run("run", "app").stdout
     assert run("build", "app").stderr.endswith("2 reused, 0 executed, 0 failed\n")
+    bad_epoch = run("build", "--json", env={"SOURCE_DATE_EPOCH": "not-a-number"}, code=1)
+    bad_events = [json.loads(line) for line in bad_epoch.stderr.splitlines()
+                  if line.startswith("{")]
+    assert any("SOURCE_DATE_EPOCH" in json.dumps(event) for event in bad_events), bad_epoch.stderr
+    state = work / ".sf-v3" / ("app.exe" if os.name == "nt" else "app")
+    assert (state / "history.sf3").exists()
+
+    def journal(paths):
+        body = b"SF3I\x01\x00\x00\x00" + struct.pack("<I", len(paths))
+        for path in sorted(paths):
+            encoded = path.encode()
+            body += struct.pack("<I", len(encoded)) + encoded
+        return body + blake2b(body, digest_size=32).digest()
+
+    inflight = state / "inflight.sf3"
+    inflight.write_bytes(journal(["unowned/product"]))
+    doctor = run("doctor").stdout
+    assert "In-flight   1 products" in doctor and "clean blocked" in doctor, doctor
+    inflight.write_bytes(b"SF3I\x01\x00\x00\x00broken")
+    corrupt = run("doctor", code=1)
+    assert "in-flight ownership journal" in corrupt.stderr, corrupt.stderr
+    inflight.unlink()
     run("--compdb", "--profile=debug", "--", "app")
     assert data != json.loads(db.read_text())
     db.write_text("edited")
@@ -119,6 +168,28 @@ def check(work, cc):
     os.utime(header, ns=(stamp, stamp))
     assert "RECIPE build.c" in run("build").stderr
     assert "RECIPE" not in run("build").stderr
+    custom_cc = work / ("custom-cc" + suffix)
+    custom_link = work / ("custom-link" + suffix)
+    shutil.copy2(work / ("build" + suffix), custom_cc)
+    shutil.copy2(work / ("build" + suffix), custom_link)
+
+    compile_driver(ROOT / "tests/native_cli.c", "native_cli")
+    assert run("--driver=msvc", "--profile=sanitize", code=2).stderr
+    native_db = json.loads(run("compdb", "--driver=msvc").stdout)
+    arguments = native_db[0]["arguments"]
+    assert arguments[0] == "cl" and any(arg.startswith("/Fo") for arg in arguments)
+    assert native_db[0]["output"].endswith(".obj")
+    doctor = run("doctor", "--driver=gnu", f"--cc={custom_cc}",
+                  f"--linker={custom_link}").stdout
+    assert "custom-cc" in doctor and "custom-link" in doctor, doctor
+    driver_name = "msvc" if compiler == "cl" else "clang-cl" if compiler == "clang-cl" else "gnu"
+    options = [f"--cc={compiler}", f"--driver={driver_name}"]
+    first = stats(run("--json", "--stats", "build", *options, "--toolchain-id=native-one"))
+    assert first["started"] > 0, first
+    again = stats(run("--json", "--stats", "build", *options, "--toolchain-id=native-one"))
+    assert again["started"] == 0 and again["reused"] == first["started"], again
+    changed = stats(run("--json", "--stats", "build", *options, "--toolchain-id=native-two"))
+    assert changed["started"] > 0, changed
     print("CLI: starter, doctor, targets, tests, IDE database and driver refresh OK")
 
     compile_driver(ROOT / "tests/builder_cli.c", "builder_cli")
@@ -179,6 +250,24 @@ def check(work, cc):
     assert "8 reused, 0 executed" in run("demo", "--profile=release").stderr
     run("clean", "--profile=release")
     assert (work / "bin" / ("demo" + suffix)).exists()
+    assert run("--driver=msvc", "--profile=sanitize", code=2).stderr
+    builder_db = json.loads(run("compdb", "--driver=msvc").stdout)
+    assert builder_db
+    assert all(entry["arguments"][0] == "cl" and entry["output"].endswith(".obj") and
+               any(arg.startswith("/Fo") for arg in entry["arguments"])
+               for entry in builder_db)
+    doctor = run("doctor", f"--cc={custom_cc}", f"--linker={custom_link}").stdout
+    assert "custom-cc" in doctor and "custom-link" in doctor, doctor
+    builder_options = [f"--cc={compiler}", f"--driver={driver_name}"]
+    first = stats(run("--json", "--stats", "demo", *builder_options,
+                      "--toolchain-id=builder-one"))
+    assert first["started"] > 0, first
+    again = stats(run("--json", "--stats", "demo", *builder_options,
+                      "--toolchain-id=builder-one"))
+    assert again["started"] == 0 and again["reused"] == first["started"], again
+    changed = stats(run("--json", "--stats", "demo", *builder_options,
+                        "--toolchain-id=builder-two"))
+    assert changed["started"] > 0, changed
     (work / "demo/main.c").unlink()
     (work / "demo").rmdir()
     run("clean")

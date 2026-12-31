@@ -22,11 +22,16 @@ struct SF_Target {
     sfz_UnitNode *units, *last_unit;
     sfz_LinkNode *links, *last_link;
 };
+static void sfz_builder_error(SF_Builder *b, const char *message) {
+    if (b && !b->error)
+        b->error = message;
+}
 static SF_Target *sfz_target(SF_Builder *b, const char *name, SF_TargetKind kind) {
     if (!b)
         return NULL;
     if (!sfz_path(name) || strchr(name, '/') || strpbrk(name, "{}")) {
-        b->error = "expected a nonempty target name without directory components or braces";
+        sfz_builder_error(
+            b, "expected a nonempty target name without directory components or braces");
         return NULL;
     }
     SF_Target *t = SF_ARRAY(&b->storage, SF_Target, 1);
@@ -54,7 +59,7 @@ SF_Target *sf_shared_library(SF_Builder *b, const char *name) {
 void sf_target_output(SF_Target *t, const char *path) {
     if (t) {
         if (!sfz_path(path))
-            t->owner->error = "expected a canonical relative output path";
+            sfz_builder_error(t->owner, "expected a canonical relative output path");
         else
             t->output = sf_arena_strdup(&t->owner->storage, path);
     }
@@ -63,7 +68,7 @@ void sf_sources_add(SF_Target *t, const char *dir) {
     if (!t)
         return;
     if (!sfz_path(dir))
-        t->owner->error = "expected a canonical relative source directory";
+        sfz_builder_error(t->owner, "expected a canonical relative source directory");
     else
         sf_cmd_append(&t->dirs, sf_arena_strdup(&t->owner->storage, dir));
 }
@@ -90,7 +95,7 @@ void sf_include(SF_Target *t, const char *dir) {
     if (!t)
         return;
     if (!sfz_nonempty(dir))
-        t->owner->error = "expected a nonempty include directory";
+        sfz_builder_error(t->owner, "expected a nonempty include directory");
     else
         sf_flags(t, "-I", dir);
 }
@@ -110,7 +115,7 @@ void sf_link(SF_Target *t, SF_Target *lib) {
     if (!t)
         return;
     if (!lib || lib->owner != t->owner || lib->kind == SF_EXECUTABLE) {
-        t->owner->error = "sf_link requires a library in the same builder";
+        sfz_builder_error(t->owner, "sf_link requires a library in the same builder");
         return;
     }
     sfz_LinkNode *edge = SF_ARRAY(&t->owner->storage, sfz_LinkNode, 1);
@@ -125,7 +130,7 @@ void sf_test_args(SF_Builder *b, const char *name, SF_Target *app, const char *c
     if (!b)
         return;
     if (!sfz_nonempty(name) || !app || app->owner != b || app->kind != SF_EXECUTABLE) {
-        b->error = "sf_test requires a name and an executable from the same builder";
+        sfz_builder_error(b, "sf_test requires a name and an executable from the same builder");
         return;
     }
     SF_Arena *a = &b->storage;

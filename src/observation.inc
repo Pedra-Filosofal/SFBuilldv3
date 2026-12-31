@@ -395,6 +395,10 @@ static bool sfz_common_context(const SF_Context *ctx, SF_ObsEpoch *e) {
 }
 static bool sfz_observe(const SF_Context *c, SF_ObsEpoch *e, const sfz_Record *results) {
     const SF_Config *cfg = c->cfg;
+    const char *epoch = getenv("SOURCE_DATE_EPOCH");
+    if (epoch && (!*epoch || strspn(epoch, "0123456789") != strlen(epoch)))
+        return sfz_error(c->request, SF_DIAG_OBSERVATION, SIZE_MAX, "SOURCE_DATE_EPOCH",
+                         "SOURCE_DATE_EPOCH expected non-negative decimal seconds");
     if (!sfz_common_context(c, e))
         return sfz_error(c->request, SF_DIAG_OBSERVATION, SIZE_MAX, NULL,
                          "cannot observe source roots or environment");

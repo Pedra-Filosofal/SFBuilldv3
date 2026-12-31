@@ -164,6 +164,34 @@ int main(int argc, char **argv) {
     assert(sf_builder_build(&b, plan).result == SF_ERROR);
     sf_builder_free(&b);
     sf_builder_free(&foreign);
+    SF_Builder errors = {0};
+    SF_Target *bad = sf_executable(&errors, "bad");
+    sf_link(bad, NULL);
+    assert(errors.error && strstr(errors.error, "sf_link requires a library") != NULL);
+    sf_target_output(bad, "../bad");
+    assert(errors.error && strstr(errors.error, "sf_link requires a library") != NULL);
+    sf_builder_free(&errors);
+    SF_Builder shared = {.toolchain.compiler = compiler};
+    SF_Target *library = sf_shared_library(&shared, "shared");
+    SF_Target *consumer = sf_executable(&shared, "consumer");
+    assert(library && consumer);
+    source("src/shared.c");
+    sf_source(library, "src/shared.c");
+    sf_source(consumer, "src/one.c");
+    sf_link(consumer, library);
+    SF_Arena names = {0};
+#ifdef _WIN32
+    const char *library_name = "bin/shared.dll";
+#elif defined(__APPLE__)
+    const char *library_name = "bin/libshared.dylib";
+#else
+    const char *library_name = "bin/libshared.so";
+#endif
+    assert(!strcmp(sfz_builder_output(&names, library, SF_DRIVER_GNU), library_name));
+    sf_arena_free(&names);
+    SF_Request all = {.mode = SF_PLAN};
+    assert(sf_builder_build(&shared, all).pending == 4);
+    sf_builder_free(&shared);
     free(compiler);
     puts("Builder: repeated translation, rescanning, stable handles and invalid links OK");
     return 0;

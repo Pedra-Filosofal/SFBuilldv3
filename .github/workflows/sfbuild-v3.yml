@@ -73,7 +73,7 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: python3 -u tests/run.py --sanitize --rounds 12
-      - name: Fuzzing dos sete leitores com libFuzzer, ASan e UBSan
+      - name: Fuzzing dos oito leitores com libFuzzer, ASan e UBSan
         if: matrix.suite == 'sanitize'
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1

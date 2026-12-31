@@ -102,8 +102,25 @@ def tree():
                      header + root + path(b"out/a") + u32(2) + u32(0) + ZERO]
 
 
+def inflight():
+    header = b"SF3I" + u32(1)
+
+    def body(names, count=None):
+        names = list(names)
+        return (header + u32(len(names) if count is None else count) +
+                b"".join(path(name) for name in names))
+
+    good = [body([b"a"]), body([b"a", b"z"]),
+            body([b"a", b"out/a", b"out/b"]), body([b"x" * 65536])]
+    bad = [body([b"z", b"a"]), body([b"a", b"a"]), body([b"../x"]), body([b""]),
+           body([b"a"], count=2), body([], count=0), body([b"a"], count=1000001),
+           header + u32(1) + u32(5) + b"ab", body([b"x" * 65537])]
+    return good, bad
+
+
 FORMATS = {"gnu": gnu, "msvc": msvc, "history": lambda: records(False),
-           "certificate": lambda: records(True), "hint": hint, "manifest": manifest, "tree": tree}
+           "certificate": lambda: records(True), "hint": hint, "manifest": manifest, "tree": tree,
+           "inflight": inflight}
 
 
 def cases(target):

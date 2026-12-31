@@ -172,7 +172,7 @@ def main():
         if args.suite in ("native", "all"):
             if os.name == "nt" or sys.platform == "darwin":
                 for name in ("arena", "native_paths", "builder", "filesystem", "recipe_time",
-                             "limits"):
+                             "limits", "diagnostics"):
                     exe = compile_test(work, f"tests/integration/{name}.c", args.cc)
                     sp.run([exe], cwd=exe.parent, check=True)
                 sp.run([sys.executable, root / "tests/cli_ux.py", args.cc], check=True)

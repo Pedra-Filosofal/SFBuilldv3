@@ -68,42 +68,87 @@ static bool sfz_claims_load(const char *state, sfz_Claims *claims) {
         }
         SFZ_PUSH(&claims->names, s);
     }
-    ok = sfz_wire_done(&w, ok && claims->names.n == n);
+    ok = sfz_wire_done(&w, ok && claims->names.n == n && w.at == w.n);
     for (size_t i = 0; ok && i < claims->names.n; i++)
         ok = sfz_insert(&claims->index, claims->names.v[i], i);
     if (!ok)
         sfz_claims_free(claims);
     return ok;
 }
-static bool sfz_claims_save(const char *state, const sfz_Graph *g) {
-    if (!g->products)
-        return true;
+static bool sfz_claims_write(const char *state, const char **names, size_t n) {
     char *path = sf_path_join(state, "inflight.sf3");
-    const char **names = sf_priv_zero(g->products, sizeof *names);
-    size_t n = 0;
-    for (size_t i = 0; i < g->products; i++)
-        if (g->wanted[g->out[i].owner])
-            names[n++] = g->out[i].path;
-    qsort(names, n, sizeof *names, sfz_cmp);
     if (!n) {
-        free(names);
+        bool ok = sfz_remove(path);
         free(path);
-        return true;
+        return ok;
     }
+    const char **sorted = sf_priv_zero(n, sizeof *sorted);
+    if (n)
+        memcpy(sorted, names, n * sizeof *names);
+    qsort(sorted, n, sizeof *sorted, sfz_cmp);
+    size_t count = 0;
+    for (size_t i = 0; i < n; i++)
+        if (!count || strcmp(sorted[count - 1], sorted[i]))
+            sorted[count++] = sorted[i];
     char *tmp = NULL;
     FILE *f = sfz_stage(path, &tmp);
     bool ok = false;
     if (f) {
         sfz_Writer w = {.f = f, .h = sf_priv_hash_init(), .ok = true};
         sfz_write(&w, "SF3I\001\0\0\0", 8);
-        sfz_write32(&w, n);
-        for (size_t i = 0; i < n; i++)
-            sfz_writepath(&w, names[i]);
+        sfz_write32(&w, count);
+        for (size_t i = 0; i < count; i++)
+            sfz_writepath(&w, sorted[i]);
         ok = sfz_publish(f, tmp, path, sfz_writer_done(&w));
     }
-    free(names);
+    free(sorted);
     free(path);
     return ok;
+}
+/* New claims are added to any uncommitted claims from an earlier crash. */
+static bool sfz_claims_save(const char *state, const sfz_Graph *g) {
+    sfz_Claims previous = {0};
+    if (!sfz_claims_load(state, &previous))
+        return false;
+    const char **names = sf_priv_zero(previous.names.n + g->products, sizeof *names);
+    size_t n = 0;
+    for (size_t i = 0; i < previous.names.n; i++)
+        names[n++] = previous.names.v[i];
+    for (size_t i = 0; i < g->products; i++)
+        if (g->wanted[g->out[i].owner])
+            names[n++] = g->out[i].path;
+    bool ok = sfz_claims_write(state, names, n);
+    free(names);
+    sfz_claims_free(&previous);
+    return ok;
+}
+/* Restore the claims that existed before this session, discarding only the
+   paths this session added after a clean rollback. */
+static void sfz_claims_restore(const char *state, const sfz_Claims *claims) {
+    const char **names = sf_priv_zero(claims->names.n, sizeof *names);
+    for (size_t i = 0; i < claims->names.n; i++)
+        names[i] = claims->names.v[i];
+    (void)sfz_claims_write(state, names, claims->names.n);
+    free(names);
+}
+/* A successful session accepted every wanted product and keeps unrelated
+   uncommitted claims from an earlier crash. No history is re-read here. */
+static void sfz_claims_finish(const char *state, const sfz_Claims *previous,
+                              const sfz_History *history, const sfz_Graph *g) {
+    sfz_Map wanted = {0};
+    for (size_t i = 0; i < g->products; i++)
+        if (g->wanted[g->out[i].owner])
+            sfz_insert(&wanted, g->out[i].path, 0);
+    const char **keep = sf_priv_zero(previous->names.n, sizeof *keep);
+    size_t n = 0;
+    for (size_t i = 0; i < previous->names.n; i++) {
+        const char *name = previous->names.v[i];
+        if (!sfz_previous(history, name) && sfz_lookup(&wanted, name) == SIZE_MAX)
+            keep[n++] = name;
+    }
+    (void)sfz_claims_write(state, keep, n);
+    free(keep);
+    free(wanted.v);
 }
 static void sfz_claims_clear(const char *state) {
     char *path = sf_path_join(state, "inflight.sf3");

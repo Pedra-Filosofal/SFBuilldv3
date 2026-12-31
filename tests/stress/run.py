@@ -259,6 +259,7 @@ def faults(base):
     for nth in range(1, len(before[0]) + 1):
         q, err = result(launch(d, mode="rollback", nth=nth), failure=True)
         assert q["injected"] and q["warnings"] == 1, (q, err)
+        assert (d / "db/inflight.sf3").exists(), (nth, q, err)
         assert (d / "db/history.sf3").read_bytes() == before[1]
         backup, = d.rglob("*.sf-tmp.*")
         current = snapshot(d)
@@ -269,6 +270,7 @@ def faults(base):
         assert state(d) == before
     build(d)
     assert snapshot(d) == expected(d)
+    assert not (d / "db/inflight.sf3").exists()
     reusable(d)
     print("Rollback faults: all five backups preserved, identified and recovered OK")
 
@@ -1025,7 +1027,7 @@ def recovery(base):
     d = fresh("recovery-clean-after-error")
     (d / "src/left").write_text("changed")
     report, err = result(launch(d, mode="rollback", jobs=1), failure=True)
-    assert (d / "db/inflight.sf3").exists(), (report, err)
+    assert not (d / "db/inflight.sf3").exists(), (report, err)
     report = build(d, mode="clean", jobs=1)
     assert report["result"] == 1, report
     assert not (d / "db/history.sf3").exists() and not (d / "out/final").exists()
@@ -1063,6 +1065,61 @@ def recovery(base):
     assert "unowned output already exists" in err, (report, err)
     assert (d / "out/right").read_text() == "user data"
     print("Recovery: partial-target journal does not claim unobserved outputs OK", flush=True)
+
+    # An ordinary failed cold build owns no installed products, so clean must
+    # work afterwards. A failure when adding a new target preserves only the
+    # commands that were already accepted in history.
+    d = base / "recovery-ordinary-cold-failure"
+    if d.exists():
+        shutil.rmtree(d)
+    workspace(d)
+    (d / "fail-worker").touch()
+    report, err = result(launch(d, jobs=1), failure=True)
+    assert report["failed"] == 1 and not (d / "db/inflight.sf3").exists(), (report, err)
+    report = build(d, mode="clean", jobs=1)
+    assert report["result"] != -1 and not (d / "db/history.sf3").exists(), report
+    (d / "fail-worker").unlink()
+    report = build(d, jobs=1)
+    assert products(d) == expected(d), report
+    reusable(d, check_temps=False, jobs=1)
+    print("Recovery: ordinary cold failure clears its claims and clean works OK", flush=True)
+
+    d = fresh("recovery-ordinary-new-target")
+    (d / "fail-worker").touch()
+    report, err = result(launch(d, workload="extend", jobs=1), failure=True)
+    assert report["failed"] == 1 and not (d / "db/inflight.sf3").exists(), (report, err)
+    report = build(d, mode="clean", jobs=1)
+    assert report["result"] == 1, report
+    assert not (d / "db/history.sf3").exists()
+    assert not (d / "out/join").exists() and not (d / "out/extra").exists()
+    (d / "fail-worker").unlink()
+    report = build(d, jobs=1)
+    assert products(d) == expected(d), report
+    reusable(d, check_temps=False, jobs=1)
+    print("Recovery: ordinary failure while adding a target clears only session claims OK",
+          flush=True)
+
+    # A successful build for one target must not erase claims for products
+    # installed by an earlier crash of a different partial target.
+    d = base / "recovery-partial-claims-preserved"
+    if d.exists():
+        shutil.rmtree(d)
+    workspace(d)
+    child = launch(d, jobs=1, target="out/q", crash="accept", crash_nth=1)
+    out, err = child.communicate(timeout=60)
+    assert child.returncode == 99, (child.returncode, out, err)
+    claims = d / "db/inflight.sf3"
+    assert claims.exists() and b"out/p" in claims.read_bytes() and b"out/q" in claims.read_bytes()
+    report = build(d, target="out/right", jobs=1)
+    assert report["result"] == 1, report
+    data = claims.read_bytes()
+    assert b"out/p" in data and b"out/q" in data and b"out/right" not in data
+    report = build(d, jobs=1)
+    assert products(d) == expected(d), report
+    assert not claims.exists()
+    reusable(d, check_temps=False, jobs=1)
+    print("Recovery: partial-success build preserves earlier crash claims and later converges OK",
+          flush=True)
 
 
 def lifecycle(base):

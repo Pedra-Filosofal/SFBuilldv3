@@ -104,10 +104,28 @@ static int sfz_doctor(SF_Project p, sfz_Front front, const SF_Request *r) {
         const char *path = sf_arena_join(&built.storage, p.state, "history.sf3");
         const char *guard = sf_arena_join(&built.storage, p.state, "pending");
         sfz_History h = {0};
-        if (!sfz_load(path, &h))
+        bool history_ok = sfz_load(path, &h);
+        if (!history_ok)
             ok = sfz_error(r, SF_DIAG_CHECKPOINT, SIZE_MAX, path, "cannot read project history");
         else
             printf("History      %zu products\n", h.count);
+        sfz_Claims claims = {0};
+        if (!sfz_claims_load(p.state, &claims))
+            ok = sfz_error(r, SF_DIAG_CHECKPOINT, SIZE_MAX,
+                           sf_arena_join(&built.storage, p.state, "inflight.sf3"),
+                           "cannot read in-flight ownership journal");
+        else if (claims.names.n) {
+            size_t blocked = 0;
+            if (history_ok)
+                for (size_t i = 0; i < claims.names.n; i++)
+                    if (!sfz_previous(&h, claims.names.v[i]))
+                        blocked++;
+            printf("In-flight   %zu products", claims.names.n);
+            if (blocked)
+                printf(" (%zu not in history; clean blocked until a build)", blocked);
+            putchar('\n');
+        }
+        sfz_claims_free(&claims);
         sfz_history_free(&h);
         if (!sfz_fenced(guard))
             ok = sfz_error(r, SF_DIAG_REMOTE, SIZE_MAX, guard, "unconfirmed remote work");

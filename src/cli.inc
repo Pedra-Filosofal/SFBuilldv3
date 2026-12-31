@@ -344,16 +344,18 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, const SF_Native *na
                 return sfz_usage(&d, "--worker accepts at most 1024 workers", NULL);
         } else if (!strncmp(s, "--executor-id=", 14))
             pool.identity = s + 14;
-        else if (!strncmp(s, "--ssh=", 6))
+        else if (!strncmp(s, "--ssh=", 6) && s[6])
             pool.ssh = s + 6;
-        else if (!strncmp(s, "--ssh-config=", 13))
+        else if (!strncmp(s, "--ssh-config=", 13) && s[13])
             pool.ssh_config = s + 13;
-        else if (!strncmp(s, "--workspace=", 12))
+        else if (!strncmp(s, "--workspace=", 12) && s[12])
             pool.workspace = s + 12;
         else if (!strncmp(s, "--confirm-stopped=", 18) && s[18])
             confirming = true;
         else if (!strcmp(s, "--confirm-stopped=") || !strcmp(s, "--cc=") ||
-                 !strcmp(s, "--toolchain-id=") || !strcmp(s, "--linker="))
+                 !strcmp(s, "--toolchain-id=") || !strcmp(s, "--linker=") ||
+                 !strcmp(s, "--ssh=") || !strcmp(s, "--ssh-config=") ||
+                 !strcmp(s, "--workspace="))
             return sfz_usage(&d, "expected a nonempty option value", s);
         else if (!strncmp(s, "--cc=", 5) && s[5])
             p.cc = s + 5;
@@ -370,6 +372,7 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, const SF_Native *na
                 p.toolchain.driver = SF_DRIVER_CLANG_CL;
             else
                 return sfz_usage(&d, "--driver expected gnu, msvc or clang-cl", s + 9);
+            driver = true;
         } else if (!strncmp(s, "--shared-cache=", 15))
             r.shared.directory = s + 15;
         else if (!strncmp(s, "--cache-scope=", 14))
@@ -457,6 +460,16 @@ static int sfz_cli_main(int argc, char **argv, SF_Project p, const SF_Native *na
                          : r.jobs             ? "--jobs"
                          : r.keep_going       ? "--keep-going"
                                               : "--stats");
+    if (cmd == INIT_CMD &&
+        (r.cache || r.shared.directory || r.jobs || r.keep_going || stats ||
+         strcmp(profile, "default")))
+        return sfz_usage(&d, "init does not accept build options",
+                         r.jobs               ? "--jobs"
+                         : r.cache            ? "--cache"
+                         : r.shared.directory ? "--shared-cache"
+                         : r.keep_going       ? "--keep-going"
+                         : stats              ? "--stats"
+                                              : "--profile");
     if (pool.n && !sfz_nonempty(pool.identity))
         return sfz_usage(&d, "--worker requires a nonempty --executor-id=ID", NULL);
     if (pool.n && (cmd == SF_CLEAN || cmd == DB_CMD || cmd == TARGETS_CMD || cmd == RECOVER_CMD ||

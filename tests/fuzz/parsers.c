@@ -7,7 +7,7 @@
 #endif
 #include <assert.h>
 
-enum Format { GNU, MSVC, HISTORY, CERTIFICATE, HINT, MANIFEST, TREE };
+enum Format { GNU, MSVC, HISTORY, CERTIFICATE, HINT, MANIFEST, TREE, INFLIGHT };
 static enum Format format;
 static const char *expect;
 static const char *file;
@@ -25,7 +25,7 @@ int LLVMFuzzerInitialize(int *argc, char ***argv) {
     (void)argc;
     (void)argv;
     static const char *const names[] = {"gnu",  "msvc",     "history", "certificate",
-                                        "hint", "manifest", "tree"};
+                                        "hint", "manifest", "tree",    "inflight"};
     const char *target = getenv("SF_FUZZ_TARGET");
     size_t i = 0;
     while (i < SF_COUNT_OF(names) && target && strcmp(target, names[i]))
@@ -39,6 +39,9 @@ int LLVMFuzzerInitialize(int *argc, char ***argv) {
         assert(sf_mkdirs(format == HINT ? "cache/sf3-v1/deps" : "cache/sf3-v1/actions"));
         cache_path = sfz_store_path(&(SF_Context){.request = &request}, kind, (SF_Digest){0});
         file = cache_path;
+    } else if (format == INFLIGHT) {
+        assert(sf_mkdirs("state"));
+        file = "state/inflight.sf3";
     } else
         file = "sample";
     sample = fopen(file, "wb");
@@ -108,6 +111,21 @@ static bool records(void) {
     return ok;
 }
 static bool cache(void) {
+    if (format == INFLIGHT) {
+        sfz_Claims claims = {0};
+        bool ok = sfz_claims_load("state", &claims);
+        if (ok) {
+            assert(claims.names.n && claims.names.n <= 1000000u);
+            for (size_t i = 0; i < claims.names.n; i++) {
+                const char *name = claims.names.v[i];
+                assert(sfz_path(name));
+                if (i)
+                    assert(strcmp(claims.names.v[i - 1], name) < 0);
+            }
+        }
+        sfz_claims_free(&claims);
+        return ok;
+    }
     size_t first[] = {0, 1};
     sfz_Product output = {.path = "out", .kind = SF_FILE};
     sfz_Graph g = {.first = first, .out = &output};

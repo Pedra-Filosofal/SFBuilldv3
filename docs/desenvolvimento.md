@@ -57,7 +57,7 @@ CC=clang ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error
 
 O mapa de itens cobertos é comparado com `tools/coverage-baseline.json`. Na primeira execução no Linux, gere o arquivo com `python3 tools/coverage.py --update-baseline` e versione-o; o script registra o compilador e o hash do header. As execuções seguintes falham quando um item já coberto deixa de ser coberto. `--recheck` executa a suíte duas vezes e exige mapas idênticos. Atualize o baseline de forma explícita quando a redução for intencional.
 
-O job de cobertura do GitHub Actions publica o mapa medido como artefato `coverage-map` (`current.json`); copie esse arquivo para `tools/coverage-baseline.json` e faça commit para ativar o gate. Enquanto o baseline não existir, o comando avisa e mantém o gate inativo.
+O job de cobertura do GitHub Actions publica o mapa medido como artefato `coverage-map` (`current.json`); copie esse arquivo para `tools/coverage-baseline.json` e faça commit para atualizar o gate. Se o baseline não existir, o comando avisa e mantém o gate inativo.
 
 Acrescente `--scale` ao comando de cobertura para testar 1.500 tarefas com 1.024 dependências cada.
 
@@ -80,6 +80,7 @@ Cada formato roda em um processo separado. `--runs 0` verifica somente os casos 
 | `msvc` | JSON de dependências, versão, fonte, UTF-8, escapes Unicode e campos duplicados |
 | `history`, `certificate` | Dicionário, referências, versões, campos provisórios e detalhes opcionais. Após uma leitura válida, a suíte grava e relê os registros e confere as evidências |
 | `hint`, `manifest`, `tree` | Listas de dependências, manifesto de ação e inventário de árvore do cache compartilhado |
+| `inflight` | Diário de propriedade: magic, contagem, caminhos ordenados, limites, truncamento e checksum; após aceitação confere ordem estrita, caminhos canônicos e cardinalidade |
 
 O [teste em C](../tests/fuzz/parsers.c) chama os leitores do header em um diretório temporário. Nenhum comando ou caminho extraído das amostras é executado ou aberto. Nos formatos binários, cada amostra contém o corpo do registro. O teste calcula o checksum antes da leitura e verifica separadamente a rejeição de checksums alterados. O limite por entrada é 128 KiB.
 
@@ -116,7 +117,7 @@ O diário `<estado>/inflight.sf3` registra os produtos declarados antes da prime
 
 As suítes focadas `--suite extras` (árvore/programa, `clean`, tickets, publicação concorrente e corrupção), `shared`, `tickets`, `recipe` e `network` permitem repetir um bloco sem o restante. `network` só roda com `SF3_NETWORK_CACHE` apontando para um diretório SMB/NFS real; sem a variável, imprime `skipped`. Com ela, publica, pausa um publicador, repara um manifesto truncado e lê por um workspace novo, exercitando lock e substituição atômica nesse filesystem.
 
-Os [testes de integração](../tests/integration/) incluem ainda [filesystem.c](../tests/integration/filesystem.c), com semânticas de nome e acesso por plataforma, e [limits.c](../tests/integration/limits.c): argv acima do limite de `exec`/Windows, o maior valor de variável de ambiente aceito documentado no Windows (32.766 caracteres) observado por um build, históricos acima de 64 MiB, contagem acima de 1.000.000, `EMFILE` via `RLIMIT_NOFILE` no POSIX e OOM forçado por Job Object/`RLIMIT_AS`. Acima do máximo de ambiente, o CRT da Microsoft encerra o processo como parâmetro inválido em vez de devolver erro; o teste não faz essa chamada dentro do processo de teste. No macOS o limite externo de memória é pulado porque `RLIMIT_AS` não é confiável nesse sistema.
+Os [testes de integração](../tests/integration/) incluem ainda [filesystem.c](../tests/integration/filesystem.c), com semânticas de nome e acesso por plataforma, e [limits.c](../tests/integration/limits.c): argv acima do limite de `exec`/Windows, o maior valor de variável de ambiente aceito por `sf_env_set` no Windows (32.766 caracteres), com um build observando um valor de 64 caracteres, históricos acima de 64 MiB, contagem acima de 1.000.000, `EMFILE` via `RLIMIT_NOFILE` no POSIX e OOM forçado por Job Object/`RLIMIT_AS`. Acima do máximo de ambiente, o CRT da Microsoft encerra o processo como parâmetro inválido em vez de devolver erro; o teste não faz essa chamada dentro do processo de teste. No macOS o limite externo de memória é pulado porque `RLIMIT_AS` não é confiável nesse sistema.
 
 `--suite base` executa apenas os eixos clássicos (diferencial, concorrência e falhas de I/O), para jobs com sanitizadores; `all`, o padrão, acrescenta crash, recuperação e memória.
 
