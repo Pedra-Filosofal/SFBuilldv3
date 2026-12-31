@@ -296,20 +296,22 @@ def starter_examples(base):
         shutil.copytree(example / "src", d / "src")
         if name == "library":
             shutil.copytree(example / "include", d / "include")
-        run([*cc, *flags, example / "build.c", "-o", d / "build"], d)
+        driver = name + "-build"
+        run([*cc, *flags, example / "build.c", "-o", d / driver], d)
         env = {**os.environ, "CC": "gcc"}
         if name == "hello":
-            assert run(["./build", "test", "--list"], d, env=env).stdout.splitlines() == ["smoke", "greeting"]
-            assert "PASS greeting" in run(["./build", "test", "greeting"], d, env=env).stderr
+            assert run(["./" + driver, "test", "--list"], d, env=env).stdout.splitlines() == [
+                "smoke", "greeting"]
+            assert "PASS greeting" in run(["./" + driver, "test", "greeting"], d, env=env).stderr
         else:
-            run(["./build", "sum"], d, env=env)
+            run(["./" + driver, "sum"], d, env=env)
             assert (d / "bin/libsum.a").exists() and not (d / "bin/demo").exists()
-            assert "2 reused, 2 executed" in run(["./build"], d, env=env).stderr
+            assert "2 reused, 2 executed" in run(["./" + driver], d, env=env).stderr
             assert run(["./bin/demo"], d).stdout.strip() == "42"
-            assert "4 reused, 0 executed" in run(["./build"], d, env=env).stderr
-            assert run(["./build", "run", "demo"], d, env=env).stdout.strip() == "42"
-            assert "PASS smoke" in run(["./build", "test", "smoke"], d, env=env).stderr
-        run(["./build", "clean"], d, env=env)
+            assert "4 reused, 0 executed" in run(["./" + driver], d, env=env).stderr
+            assert run(["./" + driver, "run", "demo"], d, env=env).stdout.strip() == "42"
+            assert "PASS smoke" in run(["./" + driver, "test", "smoke"], d, env=env).stderr
+        run(["./" + driver, "clean"], d, env=env)
         assert not any(d.rglob("*.o")) and not (d / "bin/demo").exists()
     print("Starter recipes: named tests, static archive, selective build and clean OK")
 
@@ -317,15 +319,16 @@ def starter_examples(base):
 def native_example(base):
     d = base / "native-example"
     shutil.copytree(ROOT / "examples" / "native" / "src", d / "src")
-    run([*cc, *flags, ROOT / "examples/native/build.c", "-o", d / "build"], d)
+    driver = "native-build"
+    run([*cc, *flags, ROOT / "examples/native/build.c", "-o", d / driver], d)
     env = {**os.environ, "CC": "gcc"}
     for number, starts in [(42, 5), (42, 0), (37, 4)]:
         (d / "src/number.txt").write_text(f"{number}\n")
-        out = run(["./build"], d, env=env).stderr
+        out = run(["./" + driver], d, env=env).stderr
         assert f"{starts} executed, 0 failed" in out, out
         assert run(["./bin/app"], d).stdout.strip() == str(number)
     def cli(*args):
-        return run(["./build", *args], d, env=env)
+        return run(["./" + driver, *args], d, env=env)
 
     assert "3 reusable" in cli("why", "answer").stderr
     assert "3 reused" in cli("answer", "--fast").stderr
@@ -349,8 +352,8 @@ def native_example(base):
     cli("clean", profile)
     assert not (d / ".sf-native.debug.out/gen/answer.h").exists()
     assert (d / "gen/answer.h").is_file() and (d / "bin/app").is_file()
-    run(["./build", "verify"], d, env=env)
-    run(["./build", "clean"], d, env=env)
+    run(["./" + driver, "verify"], d, env=env)
+    run(["./" + driver, "clean"], d, env=env)
     assert not (d / "bin/app").exists() and not (d / "gen/answer.h").exists()
     print("Native example: 5 cold starts, 0 unchanged, 4 on edit, verify and clean OK")
 
@@ -991,7 +994,7 @@ def differential(base):
 
 if __name__ == "__main__":
     run([sys.executable, "tools/amalgamate.py", "--check"], ROOT)
-    print(run([sys.executable, "tests/cli_ux.py", cc[0]], ROOT).stdout, end="")
+    print(run([sys.executable, "tests/cli_ux.py", *cc], ROOT).stdout, end="")
     with tempfile.TemporaryDirectory(prefix="sf3-") as tmp:
         work = Path(tmp)
         run([*cc, *flags, ROOT / "tests/driver.c", "-o", work / "driver"], ROOT)
@@ -1005,9 +1008,9 @@ if __name__ == "__main__":
             print(run([binary], stage).stdout, end="")
             if source.stem in {"outputs", "shared_cache", "publication"}:
                 assert not list(stage.rglob("*.sf-tmp.*"))
-        for opts in [[], ["-DOLD_UDATA"]]:
-            run([*cc, *flags, *opts, ROOT/"tests/platform/kqueue_sim.c", "-o", work/"kqueue"], ROOT)
-            print(run([work/"kqueue"],work).stdout, end="")
+        for name, opts in [("kqueue", []), ("kqueue-old", ["-DOLD_UDATA"])]:
+            run([*cc, *flags, *opts, ROOT/"tests/platform/kqueue_sim.c", "-o", work/name], ROOT)
+            print(run([work/name], work).stdout, end="")
         cli_feedback(work)
         fast_mode(work)
         certificates(work)

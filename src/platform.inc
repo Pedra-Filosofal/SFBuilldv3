@@ -1149,6 +1149,23 @@ static bool sfz_under(const char *p, const char *root) {
     return !strncmp(p, root, n) && (!p[n] || p[n] == '/');
 #endif
 }
+#ifdef _WIN32
+/* Win32 strips trailing dots and spaces and maps these device names before
+   opening a file. Treat them as noncanonical instead of accepting an alias. */
+static bool sfz_win_device_name(const char *p, size_t n) {
+    size_t base = 0;
+    while (base < n && p[base] != '.')
+        base++;
+    while (base && (p[base - 1] == ' ' || p[base - 1] == '.'))
+        base--;
+    static const char *const names[] = {"CON", "PRN", "AUX", "NUL", "CLOCK$"};
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++)
+        if (strlen(names[i]) == base && !_strnicmp(p, names[i], base))
+            return true;
+    return base == 4 && (!_strnicmp(p, "COM", 3) || !_strnicmp(p, "LPT", 3)) &&
+           p[3] >= '1' && p[3] <= '9';
+}
+#endif
 static bool sfz_relative(const char *p) {
     if (!p || !*p || *p == '/')
         return false;
@@ -1160,6 +1177,10 @@ static bool sfz_relative(const char *p) {
         size_t n = strcspn(p, "/");
         if (!n || (n == 1 && *p == '.') || (n == 2 && !strncmp(p, "..", 2)))
             return false;
+#ifdef _WIN32
+        if (p[n - 1] == '.' || p[n - 1] == ' ' || sfz_win_device_name(p, n))
+            return false;
+#endif
         p += n;
         if (*p && !*++p)
             return false;

@@ -34,6 +34,33 @@ static bool hit(enum Point p) {
     return true;
 }
 
+/* Crash points deliberately terminate without returning through the engine,
+   so no cleanup handler or rollback path can run. They are separate from the
+   recoverable fault counters above and are selected only by the test driver. */
+enum CrashPoint { CRASH_WRITE, CRASH_WROTE, CRASH_CLOSE, CRASH_CLOSED, CRASH_MOVE, CRASH_MOVED,
+                  CRASH_ROLLBACK_MOVE, CRASH_ROLLBACK_MOVED, CRASH_POINT_COUNT };
+static const char *const crash_names[] = {"write", "wrote", "close", "closed", "move", "moved",
+                                          "rollback-move", "rollback-moved"};
+static size_t crash_calls[CRASH_POINT_COUNT], crash_nth;
+static enum CrashPoint crash_selected = CRASH_POINT_COUNT;
+static void abrupt(void) {
+#ifdef _WIN32
+    TerminateProcess(GetCurrentProcess(), 99);
+    ExitProcess(99);
+#else
+    _exit(99);
+#endif
+}
+static void crash_point(enum CrashPoint p) {
+    crash_calls[p]++;
+    if (p == crash_selected && crash_calls[p] == crash_nth)
+        abrupt();
+}
+static void crash_move_point(bool after) {
+    crash_point(after ? CRASH_MOVED : CRASH_MOVE);
+    crash_point(after ? CRASH_ROLLBACK_MOVED : CRASH_ROLLBACK_MOVE);
+}
+
 /* A short transfer can already have modified the temporary file. Also model
    a delayed write error on close, after relinquishing the descriptor. */
 static FILE *writer;
@@ -42,14 +69,23 @@ static size_t read_block(void *buf, size_t size, size_t n, FILE *f) {
 }
 static size_t write_block(const void *buf, size_t size, size_t n, FILE *f) {
     writer = f;
-    return fwrite(buf, size, hit(WRITE) ? n / 2 : n, f);
+    crash_point(CRASH_WRITE);
+    size_t result = fwrite(buf, size, hit(WRITE) ? n / 2 : n, f);
+    crash_point(CRASH_WROTE);
+    return result;
 }
 static int close_stream(FILE *f) {
     bool dirty = writer == f;
     if (dirty)
         writer = NULL;
+    if (dirty)
+        crash_point(CRASH_CLOSE);
     int result = fclose(f);
-    return dirty && hit(FLUSH) ? EOF : result;
+    if (dirty && hit(FLUSH))
+        result = EOF;
+    if (dirty)
+        crash_point(CRASH_CLOSED);
+    return result;
 }
 #undef fread
 #undef fwrite
@@ -60,8 +96,18 @@ static int close_stream(FILE *f) {
 #define realloc(p, n) (hit(ALLOC) ? NULL : realloc((p), (n)))
 #ifdef _WIN32
 #define _read(...) (hit(BYTES) ? -1 : _read(__VA_ARGS__))
-#define MoveFileExW(...)                                                                           \
-    (hit(MOVE) ? (SetLastError(ERROR_DISK_FULL), FALSE) : MoveFileExW(__VA_ARGS__))
+static BOOL crash_move(LPCWSTR from, LPCWSTR to, DWORD flags) {
+    crash_move_point(false);
+    if (hit(MOVE)) {
+        SetLastError(ERROR_DISK_FULL);
+        return FALSE;
+    }
+    BOOL result = MoveFileExW(from, to, flags);
+    if (result)
+        crash_move_point(true);
+    return result;
+}
+#define MoveFileExW(...) crash_move(__VA_ARGS__)
 #define CreateProcessW(...)                                                                        \
     (hit(SPAWN) ? (SetLastError(ERROR_NOT_ENOUGH_MEMORY), FALSE) : CreateProcessW(__VA_ARGS__))
 #define GetExitCodeProcess(...)                                                                    \
@@ -76,7 +122,16 @@ static pid_t wait_status(pid_t pid, int *status, int flags) {
     }
     return result;
 }
-#define rename(a, b) (hit(MOVE) ? -1 : rename((a), (b)))
+static int crash_rename(const char *from, const char *to) {
+    crash_move_point(false);
+    if (hit(MOVE))
+        return -1;
+    int result = rename(from, to);
+    if (!result)
+        crash_move_point(true);
+    return result;
+}
+#define rename(a, b) crash_rename((a), (b))
 #define read(...) (hit(BYTES) ? -1 : read(__VA_ARGS__))
 #define posix_spawnp(...) (hit(SPAWN) ? EAGAIN : posix_spawnp(__VA_ARGS__))
 #define waitpid wait_status

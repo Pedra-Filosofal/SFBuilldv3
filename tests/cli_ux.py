@@ -11,27 +11,31 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def check(work, cc):
-    cl = cc in ("cl", "clang-cl")
+    compiler = cc[0]
+    cl = compiler in ("cl", "clang-cl")
     suffix = ".exe" if os.name == "nt" else ""
-    exe = work / ("build" + suffix)
+    exe = None
     header = work / "sf_build_v3.h"
     recipe = work / "build.c"
     shutil.copy(ROOT / "dist/sf_build_v3.h", header)
 
-    def compile_driver(src):
+    def compile_driver(src, name):
+        nonlocal exe
+        exe = work / (name + suffix)
         if cl:
-            cmd = [cc, "/nologo", "/std:c11", "/D_CRT_SECURE_NO_WARNINGS", "/I.", src, "/Fe" + exe.name]
+            cmd = [*cc, "/nologo", "/std:c11", "/D_CRT_SECURE_NO_WARNINGS", "/I.", src,
+                   "/Fe" + exe.name]
         else:
-            cmd = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I.", src, "-o", exe.name]
+            cmd = [*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I.", src, "-o", exe.name]
         sp.run(cmd, cwd=work, check=True, timeout=120)
 
     def run(*args, code=0):
-        p = sp.run([exe, *args], cwd=work, env=dict(os.environ, CC=cc), text=True,
+        p = sp.run([exe, *args], cwd=work, env=dict(os.environ, CC=compiler), text=True,
                    capture_output=True, timeout=90)
         assert p.returncode == code, (args, p.returncode, p.stdout, p.stderr)
         return p
 
-    compile_driver(ROOT / "tools/sf.c")
+    compile_driver(ROOT / "tools/sf.c", "bootstrap")
     run("init")
     starter = recipe.read_text()
     run("init", code=1)
@@ -40,12 +44,12 @@ def check(work, cc):
     assert "Try 'build'" in run("buid", code=2).stderr
     assert "SF_TESTS" in run("test", code=2).stderr
     if cl:
-        driver = "SF_DRIVER_MSVC" if cc == "cl" else "SF_DRIVER_CLANG_CL"
+        driver = "SF_DRIVER_MSVC" if compiler == "cl" else "SF_DRIVER_CLANG_CL"
         starter = starter.replace(".recipe = {", ".toolchain.driver = " + driver +
                                   ', .recipe = {.driver = ' + driver +
                                   ', .flags = SF_ARGS("/D_CRT_SECURE_NO_WARNINGS"), ')
         recipe.write_text(starter)
-    compile_driver(recipe.name)
+    compile_driver(recipe.name, "build")
     report = run("doctor").stdout
     assert "Compiler" in report and "Linker" in report and "History" in report
     error = run("doctor", "--cc=missing-tool-123", "--json", code=1)
@@ -117,7 +121,7 @@ def check(work, cc):
     assert "RECIPE" not in run("build").stderr
     print("CLI: starter, doctor, targets, tests, IDE database and driver refresh OK")
 
-    compile_driver(ROOT / "tests/builder_cli.c")
+    compile_driver(ROOT / "tests/builder_cli.c", "builder_cli")
     for profile in ([], ["--profile=debug"]):
         error = run("undeclared", *profile, code=1).stderr
         assert "argv[2]" in error and "piece.txt" in error and "inputs" in error, error
@@ -184,4 +188,4 @@ def check(work, cc):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="sf3 ux ") as tmp:
-        check(Path(tmp).resolve(), sys.argv[1] if len(sys.argv) > 1 else "gcc")
+        check(Path(tmp).resolve(), sys.argv[1:] or ["gcc"])

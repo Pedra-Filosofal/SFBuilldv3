@@ -419,7 +419,8 @@ static bool sfz_observe(const SF_Context *c, SF_ObsEpoch *e, const sfz_Record *r
                     return sfz_error(c->request, SF_DIAG_OBSERVATION, i, o->path,
                                      "invalid product type or path");
                 if (!results && !c->certifying && !c->request->provenance &&
-                    e->products[u].present && !sfz_previous(c->history, o->path))
+                    e->products[u].present && !sfz_previous(c->history, o->path) &&
+                    !(c->claims && sfz_lookup(c->claims, o->path) != SIZE_MAX))
                     return sfz_error(c->request, SF_DIAG_OWNERSHIP, i, o->path,
                                      "unowned output already exists");
             }

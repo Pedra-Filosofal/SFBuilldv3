@@ -1966,6 +1966,23 @@ static bool sfz_under(const char *p, const char *root) {
     return !strncmp(p, root, n) && (!p[n] || p[n] == '/');
 #endif
 }
+#ifdef _WIN32
+/* Win32 strips trailing dots and spaces and maps these device names before
+   opening a file. Treat them as noncanonical instead of accepting an alias. */
+static bool sfz_win_device_name(const char *p, size_t n) {
+    size_t base = 0;
+    while (base < n && p[base] != '.')
+        base++;
+    while (base && (p[base - 1] == ' ' || p[base - 1] == '.'))
+        base--;
+    static const char *const names[] = {"CON", "PRN", "AUX", "NUL", "CLOCK$"};
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++)
+        if (strlen(names[i]) == base && !_strnicmp(p, names[i], base))
+            return true;
+    return base == 4 && (!_strnicmp(p, "COM", 3) || !_strnicmp(p, "LPT", 3)) &&
+           p[3] >= '1' && p[3] <= '9';
+}
+#endif
 static bool sfz_relative(const char *p) {
     if (!p || !*p || *p == '/')
         return false;
@@ -1977,6 +1994,10 @@ static bool sfz_relative(const char *p) {
         size_t n = strcspn(p, "/");
         if (!n || (n == 1 && *p == '.') || (n == 2 && !strncmp(p, "..", 2)))
             return false;
+#ifdef _WIN32
+        if (p[n - 1] == '.' || p[n - 1] == ' ' || sfz_win_device_name(p, n))
+            return false;
+#endif
         p += n;
         if (*p && !*++p)
             return false;
@@ -3473,7 +3494,95 @@ typedef struct {
     const SF_Request *request;
     const char *guard, *cache, *workspace;
     bool certifying;
+    /* Products whose previous installation was interrupted before a commit.
+       Only these paths may exist without an accepted history record. */
+    const sfz_Map *claims;
 } SF_Context;
+typedef struct {
+    SF_Paths names;
+    sfz_Map index;
+} sfz_Claims;
+static void sfz_claims_free(sfz_Claims *claims) {
+    free(claims->index.v);
+    sf_paths_free(&claims->names);
+    claims->index = (sfz_Map){0};
+}
+/* Atomic ownership journal written before product installation. A crash can
+   install products before the first history commit; without this record the
+   next session cannot distinguish them from unrelated pre-existing files. */
+static bool sfz_claims_load(const char *state, sfz_Claims *claims) {
+    char *path = sf_path_join(state, "inflight.sf3");
+    sf_priv_Stat st;
+    SF_Result k = sfz_product(path, &st);
+    if (k == SF_PENDING) {
+        free(path);
+        return true;
+    }
+    FILE *f = k == SF_REUSED ? sf_priv_read_stream(path, &st) : NULL;
+    free(path);
+    if (!f)
+        return false;
+    if (st.st_size < 8 + 4 + 5 + 32 || (uint64_t)st.st_size > SFZ_CHECKPOINT_LIMIT) {
+        fclose(f);
+        return false;
+    }
+    sfz_Wire w;
+    char magic[8];
+    uint32_t n = 0;
+    bool ok = sfz_wire_begin(&w, f, (size_t)st.st_size) && sfz_take(&w, magic, 8) &&
+              !memcmp(magic, "SF3I\001\0\0\0", 8) && sfz_get32(&w, &n) && n && n <= SFZ_MAX &&
+              n <= (w.n - w.at) / 5;
+    for (size_t i = 0; ok && i < n; i++) {
+        char *s = sfz_getpath(&w);
+        if (!s || !sfz_path(s) || (i && strcmp(claims->names.v[i - 1], s) >= 0)) {
+            free(s);
+            ok = false;
+            break;
+        }
+        SFZ_PUSH(&claims->names, s);
+    }
+    ok = sfz_wire_done(&w, ok && claims->names.n == n);
+    for (size_t i = 0; ok && i < claims->names.n; i++)
+        ok = sfz_insert(&claims->index, claims->names.v[i], i);
+    if (!ok)
+        sfz_claims_free(claims);
+    return ok;
+}
+static bool sfz_claims_save(const char *state, const sfz_Graph *g) {
+    if (!g->products)
+        return true;
+    char *path = sf_path_join(state, "inflight.sf3");
+    const char **names = sf_priv_zero(g->products, sizeof *names);
+    size_t n = 0;
+    for (size_t i = 0; i < g->products; i++)
+        if (g->wanted[g->out[i].owner])
+            names[n++] = g->out[i].path;
+    qsort(names, n, sizeof *names, sfz_cmp);
+    if (!n) {
+        free(names);
+        free(path);
+        return true;
+    }
+    char *tmp = NULL;
+    FILE *f = sfz_stage(path, &tmp);
+    bool ok = false;
+    if (f) {
+        sfz_Writer w = {.f = f, .h = sf_priv_hash_init(), .ok = true};
+        sfz_write(&w, "SF3I\001\0\0\0", 8);
+        sfz_write32(&w, n);
+        for (size_t i = 0; i < n; i++)
+            sfz_writepath(&w, names[i]);
+        ok = sfz_publish(f, tmp, path, sfz_writer_done(&w));
+    }
+    free(names);
+    free(path);
+    return ok;
+}
+static void sfz_claims_clear(const char *state) {
+    char *path = sf_path_join(state, "inflight.sf3");
+    sfz_remove(path);
+    free(path);
+}
 static void sfz_graph_free(sfz_Graph *g) {
     free(g->producer.v);
     if (g->declared) {
@@ -4350,7 +4459,8 @@ static bool sfz_observe(const SF_Context *c, SF_ObsEpoch *e, const sfz_Record *r
                     return sfz_error(c->request, SF_DIAG_OBSERVATION, i, o->path,
                                      "invalid product type or path");
                 if (!results && !c->certifying && !c->request->provenance &&
-                    e->products[u].present && !sfz_previous(c->history, o->path))
+                    e->products[u].present && !sfz_previous(c->history, o->path) &&
+                    !(c->claims && sfz_lookup(c->claims, o->path) != SIZE_MAX))
                     return sfz_error(c->request, SF_DIAG_OWNERSHIP, i, o->path,
                                      "unowned output already exists");
             }
@@ -6908,6 +7018,9 @@ static bool sfz_run_rounds(const SF_Context *ctx, const char *path, size_t cap, 
                 }
             }
         }
+        if (ok && k == 0 && !readonly && !sfz_claims_save(cfg->state, g))
+            ok = sfz_error(r, SF_DIAG_CHECKPOINT, SIZE_MAX, cfg->state,
+                           "cannot record in-flight product ownership");
         if (ok) {
             if (inspect)
                 ok = sfz_inspect(ctx, &e, x);
@@ -7085,17 +7198,19 @@ static SF_Report sfz_session(const SF_Config *cfg, SF_Request request, const SF_
     SF_Arena arena = {0};
     sfz_Graph graph = {0};
     sfz_History history = {0};
+    sfz_Claims claims = {0};
     const char *path = sf_arena_join(&arena, cfg->state, "history.sf3");
     const char *lock = sf_arena_join(&arena, cfg->state, "session.lock");
     char *workspace = r->shared.directory ? sf_cwd() : NULL;
-    const SF_Context ctx = {cfg,
-                            &graph,
-                            proof ? &proof->claims : &history,
-                            r,
-                            sf_arena_join(&arena, cfg->state, "pending"),
-                            sf_arena_join(&arena, cfg->state, "objects"),
-                            workspace,
-                            certifying};
+    SF_Context ctx = {cfg,
+                      &graph,
+                      proof ? &proof->claims : &history,
+                      r,
+                      sf_arena_join(&arena, cfg->state, "pending"),
+                      sf_arena_join(&arena, cfg->state, "objects"),
+                      workspace,
+                      certifying,
+                      NULL};
     int fd = -1;
     if (!sfz_shared_config(&ctx)) {
         sfz_error(r, SF_DIAG_CACHE, SIZE_MAX, r->shared.directory,
@@ -7136,13 +7251,34 @@ static SF_Report sfz_session(const SF_Config *cfg, SF_Request request, const SF_
         sfz_error(r, SF_DIAG_CHECKPOINT, SIZE_MAX, path, "invalid or damaged V3 history");
         goto end;
     }
+    if (!certifying) {
+        if (!sfz_claims_load(cfg->state, &claims)) {
+            sfz_error(r, SF_DIAG_CHECKPOINT, SIZE_MAX, cfg->state,
+                      "invalid or damaged in-flight ownership journal");
+            goto end;
+        }
+        ctx.claims = &claims.index;
+        if (r->mode == SF_CLEAN) {
+            for (size_t i = 0; i < claims.names.n; i++)
+                if (!sfz_previous(&history, claims.names.v[i])) {
+                    sfz_error(r, SF_DIAG_CHECKPOINT, SIZE_MAX, cfg->state,
+                              "interrupted products remain; run a build before clean");
+                    goto end;
+                }
+        }
+    }
     if (!sfz_ownership(&ctx))
         goto end;
     if (r->mode == SF_CLEAN) {
-        if (sfz_clean_history(&ctx, path))
+        if (sfz_clean_history(&ctx, path)) {
             rep.result = history.count ? SF_EXECUTED : SF_REUSED;
-    } else
-        sfz_run_rounds(&ctx, path, cap, &rep);
+            sfz_claims_clear(cfg->state);
+        }
+    } else {
+        bool ok = sfz_run_rounds(&ctx, path, cap, &rep);
+        if (ok && !read)
+            sfz_claims_clear(cfg->state);
+    }
     if (certifying && rep.result == SF_REUSED) {
         if (sfz_cancelled(r) || !sfz_fenced(ctx.guard)) {
             sfz_error(r, SF_DIAG_CERTIFICATE, SIZE_MAX, ctx.guard,
@@ -7163,6 +7299,7 @@ end:
     free(workspace);
     sfz_graph_free(&graph);
     sfz_history_free(&history);
+    sfz_claims_free(&claims);
     sf_arena_free(&arena);
     return rep;
 }

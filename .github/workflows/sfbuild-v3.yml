@@ -55,7 +55,14 @@ jobs:
         run: |
           args=(--rounds 20)
           if [[ "$SCALE" == "true" ]]; then args+=(--scale); fi
-          python3 -u tools/coverage.py "${args[@]}"
+          python3 -u tools/coverage.py "${args[@]}" --write-map .tmp-coverage/current.json
+      - name: Publicar o mapa de cobertura medido
+        if: always() && matrix.suite == 'coverage'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-map
+          path: .tmp-coverage/current.json
+          if-no-files-found: ignore
       - name: Validar benchmarks, oráculos e integração com os geradores
         if: matrix.suite == 'coverage'
         run: python3 -u bench/run.py all --smoke --extra
@@ -83,7 +90,7 @@ jobs:
         run: |
           case "${{ matrix.suite }}" in
             coverage) args=(--baseline --seed 31 --rounds 48) ;;
-            sanitize) args=(--sanitize --seed 73 --rounds 24) ;;
+            sanitize) args=(--sanitize --seed 73 --rounds 24 --suite base) ;;
             native) args=(--suite diff --seed 131 --rounds 36) ;;
           esac
           python3 -u tests/stress/run.py --cc "$CC" "${args[@]}"

@@ -145,6 +145,9 @@ static bool sfz_run_rounds(const SF_Context *ctx, const char *path, size_t cap, 
                 }
             }
         }
+        if (ok && k == 0 && !readonly && !sfz_claims_save(cfg->state, g))
+            ok = sfz_error(r, SF_DIAG_CHECKPOINT, SIZE_MAX, cfg->state,
+                           "cannot record in-flight product ownership");
         if (ok) {
             if (inspect)
                 ok = sfz_inspect(ctx, &e, x);
@@ -322,17 +325,19 @@ static SF_Report sfz_session(const SF_Config *cfg, SF_Request request, const SF_
     SF_Arena arena = {0};
     sfz_Graph graph = {0};
     sfz_History history = {0};
+    sfz_Claims claims = {0};
     const char *path = sf_arena_join(&arena, cfg->state, "history.sf3");
     const char *lock = sf_arena_join(&arena, cfg->state, "session.lock");
     char *workspace = r->shared.directory ? sf_cwd() : NULL;
-    const SF_Context ctx = {cfg,
-                            &graph,
-                            proof ? &proof->claims : &history,
-                            r,
-                            sf_arena_join(&arena, cfg->state, "pending"),
-                            sf_arena_join(&arena, cfg->state, "objects"),
-                            workspace,
-                            certifying};
+    SF_Context ctx = {cfg,
+                      &graph,
+                      proof ? &proof->claims : &history,
+                      r,
+                      sf_arena_join(&arena, cfg->state, "pending"),
+                      sf_arena_join(&arena, cfg->state, "objects"),
+                      workspace,
+                      certifying,
+                      NULL};
     int fd = -1;
     if (!sfz_shared_config(&ctx)) {
         sfz_error(r, SF_DIAG_CACHE, SIZE_MAX, r->shared.directory,
@@ -373,13 +378,34 @@ static SF_Report sfz_session(const SF_Config *cfg, SF_Request request, const SF_
         sfz_error(r, SF_DIAG_CHECKPOINT, SIZE_MAX, path, "invalid or damaged V3 history");
         goto end;
     }
+    if (!certifying) {
+        if (!sfz_claims_load(cfg->state, &claims)) {
+            sfz_error(r, SF_DIAG_CHECKPOINT, SIZE_MAX, cfg->state,
+                      "invalid or damaged in-flight ownership journal");
+            goto end;
+        }
+        ctx.claims = &claims.index;
+        if (r->mode == SF_CLEAN) {
+            for (size_t i = 0; i < claims.names.n; i++)
+                if (!sfz_previous(&history, claims.names.v[i])) {
+                    sfz_error(r, SF_DIAG_CHECKPOINT, SIZE_MAX, cfg->state,
+                              "interrupted products remain; run a build before clean");
+                    goto end;
+                }
+        }
+    }
     if (!sfz_ownership(&ctx))
         goto end;
     if (r->mode == SF_CLEAN) {
-        if (sfz_clean_history(&ctx, path))
+        if (sfz_clean_history(&ctx, path)) {
             rep.result = history.count ? SF_EXECUTED : SF_REUSED;
-    } else
-        sfz_run_rounds(&ctx, path, cap, &rep);
+            sfz_claims_clear(cfg->state);
+        }
+    } else {
+        bool ok = sfz_run_rounds(&ctx, path, cap, &rep);
+        if (ok && !read)
+            sfz_claims_clear(cfg->state);
+    }
     if (certifying && rep.result == SF_REUSED) {
         if (sfz_cancelled(r) || !sfz_fenced(ctx.guard)) {
             sfz_error(r, SF_DIAG_CERTIFICATE, SIZE_MAX, ctx.guard,
@@ -400,6 +426,7 @@ end:
     free(workspace);
     sfz_graph_free(&graph);
     sfz_history_free(&history);
+    sfz_claims_free(&claims);
     sf_arena_free(&arena);
     return rep;
 }

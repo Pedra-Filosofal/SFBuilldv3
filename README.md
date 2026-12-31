@@ -173,4 +173,4 @@ Com Python 3.9+ e GCC, rode `python tools/check.py` na raiz para verificar o hea
 
 Para testar os leitores de dependências, histórico, certificados e cache com Clang, execute `python tests/fuzz/run.py`. O [guia de fuzzing](docs/desenvolvimento.md#fuzzing-estrutural) explica como limitar a campanha e reproduzir falhas.
 
-Para comparar builds incrementais com builds limpos e testar processos concorrentes, cancelamentos e falhas de I/O, execute `python tests/stress/run.py`. Veja [como repetir uma sequência de edições](docs/desenvolvimento.md#fuzzing-incremental-concorrência-e-recuperação).
+Para comparar builds incrementais com builds limpos e testar processos concorrentes, cancelamentos, falhas de I/O, interrupções abruptas, recuperação de estado e falta de memória, execute `python tests/stress/run.py`. Veja [como repetir uma sequência de edições](docs/desenvolvimento.md#fuzzing-incremental-concorrência-e-recuperação).

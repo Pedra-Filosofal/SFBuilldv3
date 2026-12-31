@@ -21,7 +21,95 @@ typedef struct {
     const SF_Request *request;
     const char *guard, *cache, *workspace;
     bool certifying;
+    /* Products whose previous installation was interrupted before a commit.
+       Only these paths may exist without an accepted history record. */
+    const sfz_Map *claims;
 } SF_Context;
+typedef struct {
+    SF_Paths names;
+    sfz_Map index;
+} sfz_Claims;
+static void sfz_claims_free(sfz_Claims *claims) {
+    free(claims->index.v);
+    sf_paths_free(&claims->names);
+    claims->index = (sfz_Map){0};
+}
+/* Atomic ownership journal written before product installation. A crash can
+   install products before the first history commit; without this record the
+   next session cannot distinguish them from unrelated pre-existing files. */
+static bool sfz_claims_load(const char *state, sfz_Claims *claims) {
+    char *path = sf_path_join(state, "inflight.sf3");
+    sf_priv_Stat st;
+    SF_Result k = sfz_product(path, &st);
+    if (k == SF_PENDING) {
+        free(path);
+        return true;
+    }
+    FILE *f = k == SF_REUSED ? sf_priv_read_stream(path, &st) : NULL;
+    free(path);
+    if (!f)
+        return false;
+    if (st.st_size < 8 + 4 + 5 + 32 || (uint64_t)st.st_size > SFZ_CHECKPOINT_LIMIT) {
+        fclose(f);
+        return false;
+    }
+    sfz_Wire w;
+    char magic[8];
+    uint32_t n = 0;
+    bool ok = sfz_wire_begin(&w, f, (size_t)st.st_size) && sfz_take(&w, magic, 8) &&
+              !memcmp(magic, "SF3I\001\0\0\0", 8) && sfz_get32(&w, &n) && n && n <= SFZ_MAX &&
+              n <= (w.n - w.at) / 5;
+    for (size_t i = 0; ok && i < n; i++) {
+        char *s = sfz_getpath(&w);
+        if (!s || !sfz_path(s) || (i && strcmp(claims->names.v[i - 1], s) >= 0)) {
+            free(s);
+            ok = false;
+            break;
+        }
+        SFZ_PUSH(&claims->names, s);
+    }
+    ok = sfz_wire_done(&w, ok && claims->names.n == n);
+    for (size_t i = 0; ok && i < claims->names.n; i++)
+        ok = sfz_insert(&claims->index, claims->names.v[i], i);
+    if (!ok)
+        sfz_claims_free(claims);
+    return ok;
+}
+static bool sfz_claims_save(const char *state, const sfz_Graph *g) {
+    if (!g->products)
+        return true;
+    char *path = sf_path_join(state, "inflight.sf3");
+    const char **names = sf_priv_zero(g->products, sizeof *names);
+    size_t n = 0;
+    for (size_t i = 0; i < g->products; i++)
+        if (g->wanted[g->out[i].owner])
+            names[n++] = g->out[i].path;
+    qsort(names, n, sizeof *names, sfz_cmp);
+    if (!n) {
+        free(names);
+        free(path);
+        return true;
+    }
+    char *tmp = NULL;
+    FILE *f = sfz_stage(path, &tmp);
+    bool ok = false;
+    if (f) {
+        sfz_Writer w = {.f = f, .h = sf_priv_hash_init(), .ok = true};
+        sfz_write(&w, "SF3I\001\0\0\0", 8);
+        sfz_write32(&w, n);
+        for (size_t i = 0; i < n; i++)
+            sfz_writepath(&w, names[i]);
+        ok = sfz_publish(f, tmp, path, sfz_writer_done(&w));
+    }
+    free(names);
+    free(path);
+    return ok;
+}
+static void sfz_claims_clear(const char *state) {
+    char *path = sf_path_join(state, "inflight.sf3");
+    sfz_remove(path);
+    free(path);
+}
 static void sfz_graph_free(sfz_Graph *g) {
     free(g->producer.v);
     if (g->declared) {

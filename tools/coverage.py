@@ -1,7 +1,8 @@
-"""Run the Linux suite and merge gcov hits for the exact generated SFBuild V3 header."""
+"""Run the Linux suite, collect gcov coverage and compare a versioned baseline."""
 
 import argparse
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -13,6 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = ROOT / "dist/sf_build_v3.h"
+BASELINE = ROOT / "tools/coverage-baseline.json"
 
 
 def sources():
@@ -33,7 +35,25 @@ def sources():
     return mapping
 
 
-def collect(folder):
+def required_binaries(scale=False):
+    names = {
+        "driver",
+        "bootstrap",
+        "build",
+        "builder_cli",
+        "kqueue",
+        "kqueue-old",
+        "build-hello",
+        "build-library",
+        "native-build",
+    }
+    names.update(path.stem for path in (ROOT / "tests/integration").glob("*.c"))
+    if scale:
+        names.add("scale")
+    return names
+
+
+def collect(folder, required):
     mapping = sources()
     modules = {}
     header_files = set()
@@ -44,19 +64,39 @@ def collect(folder):
             if Path(entry["file"]).resolve() != HEADER.resolve():
                 continue
             header_files.add(report.name.split(".gcov.json.gz")[0])
-            for kind, number, counter in (
-                ("lines", "line_number", "count"),
-                ("functions", "start_line", "execution_count"),
-            ):
-                for record in entry[kind]:
-                    module, line = mapping[record[number]]
-                    bucket = modules.setdefault(module, {"lines": {}, "functions": {}})[kind]
-                    key = line if kind == "lines" else (line, record["name"])
-                    bucket[key] = bucket.get(key, False) or record[counter] > 0
-    required = {"driver", "build", *(p.stem for p in (ROOT / "tests/integration").glob("*.c"))}
+            for record in entry["lines"]:
+                module, line = mapping[record["line_number"]]
+                bucket = modules.setdefault(
+                    module, {"lines": {}, "functions": {}, "branches": {}})
+                bucket["lines"][line] = bucket["lines"].get(line, False) or record["count"] > 0
+                for index, branch in enumerate(record.get("branches", [])):
+                    key = (line, index)
+                    bucket["branches"][key] = (
+                        bucket["branches"].get(key, False) or branch["count"] > 0)
+            for record in entry["functions"]:
+                module, line = mapping[record["start_line"]]
+                bucket = modules.setdefault(
+                    module, {"lines": {}, "functions": {}, "branches": {}})
+                key = (line, record["name"])
+                bucket["functions"][key] = (
+                    bucket["functions"].get(key, False) or record["execution_count"] > 0)
     if required - header_files:
         raise ValueError(f"Missing V3 coverage from {sorted(required - header_files)}")
     return modules
+
+
+def covered_map(modules):
+    result = {}
+    for name in sorted(modules):
+        module = modules[name]
+        result[name] = {
+            "lines": sorted(line for line, hit in module["lines"].items() if hit),
+            "functions": sorted(f"{line}:{fn}" for (line, fn), hit in module["functions"].items()
+                                if hit),
+            "branches": sorted(f"{line}:{index}"
+                               for (line, index), hit in module["branches"].items() if hit),
+        }
+    return result
 
 
 def percent(hit, total):
@@ -69,56 +109,137 @@ def render(modules):
     rows = [
         "## SFBuild V3 · GCC / Linux",
         "",
-        "| Módulo em src/ | Linhas | Funções |",
-        "|---|---:|---:|",
+        "| Módulo em src/ | Linhas | Funções | Ramos |",
+        "|---|---:|---:|---:|",
     ]
-    totals = [0, 0, 0, 0]
+    totals = [0] * 6
     for name, module in sorted(modules.items()):
-        lines, functions = module["lines"], module["functions"]
-        values = [sum(lines.values()), len(lines), sum(functions.values()), len(functions)]
+        values = []
+        for kind in ("lines", "functions", "branches"):
+            counts = module[kind]
+            values += [sum(bool(hit) for hit in counts.values()), len(counts)]
         totals = [a + b for a, b in zip(totals, values)]
-        rows.append(f"| {name} | {percent(*values[:2])} | {percent(*values[2:])} |")
+        rows.append(
+            f"| {name} | {percent(*values[0:2])} | {percent(*values[2:4])} | "
+            f"{percent(*values[4:6])} |")
     rows += [
-        f"| **Total** | **{percent(*totals[:2])}** | **{percent(*totals[2:])}** |",
+        f"| **Total** | **{percent(*totals[0:2])}** | **{percent(*totals[2:4])}** | "
+        f"**{percent(*totals[4:6])}** |",
         "",
-        "União das linhas e funções instrumentadas do header, sem duplicar os executáveis.",
-        "O resultado cobre os caminhos compilados em Linux. A cobertura de ramos não é medida.",
+        "União das linhas, funções e ramos instrumentados do header, sem duplicar os executáveis.",
+        "O resultado cobre os caminhos compilados em Linux. Cobertura de ramos vem do gcov.",
     ]
     return "\n".join(rows) + "\n"
+
+
+def measure(root, rounds, scale):
+    with tempfile.TemporaryDirectory(prefix="sf3-gcov-") as tmp:
+        folder = Path(tmp).resolve()
+        cc = ["gcc", "--coverage", "-fprofile-abs-path", "-dumpdir", str(folder) + os.sep]
+        env = dict(os.environ, CC=shlex.join(cc))
+        cmd = [sys.executable, "-u", "tests/run.py", "--rounds", str(rounds)]
+        if scale:
+            cmd += ["--scale"]
+        subprocess.run(cmd, cwd=root, env=env, check=True)
+        notes = sorted(folder.glob("*.gcno"))
+        if not notes or any(not path.with_suffix(".gcda").is_file() for path in notes):
+            raise RuntimeError("Incomplete GCC counter data")
+        subprocess.run(
+            ["gcov", "--json-format", "--branch-probabilities", *notes],
+            cwd=folder,
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        return collect(folder, required_binaries(scale))
+
+
+def gcc_version():
+    return subprocess.check_output(["gcc", "--version"], text=True).splitlines()[0]
+
+
+def payload(modules):
+    return {
+        "schema": 1,
+        "header_sha256": hashlib.sha256(HEADER.read_bytes()).hexdigest(),
+        "compiler": gcc_version(),
+        "modules": covered_map(modules),
+    }
+
+
+def differences(current, baseline):
+    problems = []
+    for name in sorted(baseline):
+        for kind in ("lines", "functions", "branches"):
+            old = set(baseline[name].get(kind, []))
+            now = set(current.get(name, {}).get(kind, []))
+            missing = sorted(old - now)
+            if missing:
+                problems.append((name, kind, missing))
+    return problems
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=20)
     parser.add_argument("--scale", action="store_true")
+    parser.add_argument("--baseline", type=Path, default=BASELINE)
+    parser.add_argument("--update-baseline", action="store_true",
+                        help="write the measured covered map to --baseline")
+    parser.add_argument("--write-map", type=Path,
+                        help="also write the measured map (baseline format) to this path")
+    parser.add_argument("--recheck", action="store_true",
+                        help="run the suite twice and require identical covered maps")
     args = parser.parse_args()
     if not sys.platform.startswith("linux") or args.rounds < 1:
         parser.error("Requires Linux and a positive number of rounds")
-    with tempfile.TemporaryDirectory(prefix="sf3-gcov-") as tmp:
-        folder = Path(tmp).resolve()
-        # Keep the counter files outside run.py's short-lived build directories.
-        cc = ["gcc", "--coverage", "-fprofile-abs-path", "-dumpdir", str(folder) + "/"]
-        env = dict(os.environ, CC=shlex.join(cc))
-        cmd = [sys.executable, "-u", "tests/run.py", "--rounds", str(args.rounds)]
-        if args.scale:
-            cmd += ["--scale"]
-        subprocess.run(cmd, cwd=ROOT, env=env, check=True)
-        notes = sorted(folder.glob("*.gcno"))
-        if not notes or any(not path.with_suffix(".gcda").is_file() for path in notes):
-            raise RuntimeError("Incomplete GCC counter data")
-        subprocess.run(
-            ["gcov", "--json-format", *notes], cwd=folder, check=True, stdout=subprocess.DEVNULL
-        )
-        modules = collect(folder)
-        table = render(modules)
-        print(table)
-        if os.environ.get("GITHUB_STEP_SUMMARY"):
-            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-                summary.write(table)
-        for file, counters in sorted(modules.items()):
-            missed = sorted(line for line, hit in counters["lines"].items() if not hit)
-            if missed:
-                print(f"src/{file} (linhas sem execução):", *missed)
+    modules = measure(ROOT, args.rounds, args.scale)
+    if args.recheck:
+        second = measure(ROOT, args.rounds, args.scale)
+        first_map, second_map = covered_map(modules), covered_map(second)
+        if first_map != second_map:
+            changed = [name for name in sorted(set(first_map) | set(second_map))
+                       if first_map.get(name) != second_map.get(name)]
+            raise SystemExit("Coverage map changed between identical runs: " + ", ".join(changed))
+        print("Coverage determinism: two identical runs produced the same covered map")
+    table = render(modules)
+    print(table)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+            summary.write(table)
+    if args.write_map:
+        args.write_map.parent.mkdir(parents=True, exist_ok=True)
+        args.write_map.write_text(
+            json.dumps(payload(modules), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"Measured coverage map: {args.write_map}")
+    if args.update_baseline:
+        args.baseline.write_text(
+            json.dumps(payload(modules), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"Coverage baseline updated: {args.baseline}")
+    else:
+        if not args.baseline.exists():
+            print(
+                f"Coverage baseline is missing: {args.baseline}. Regression gating is inactive. "
+                "Run on Linux with --update-baseline and commit the result.",
+                file=sys.stderr,
+            )
+        else:
+            baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
+            if baseline.get("schema") != 1:
+                raise SystemExit("Unsupported coverage baseline schema")
+            if baseline.get("header_sha256") != hashlib.sha256(HEADER.read_bytes()).hexdigest():
+                print("Coverage baseline was recorded for a different header.")
+            problems = differences(covered_map(modules), baseline.get("modules", {}))
+            if problems:
+                for name, kind, missing in problems:
+                    print(f"Coverage regression in src/{name} ({kind}): {missing[:20]}",
+                          file=sys.stderr)
+                raise SystemExit(
+                    "Covered items regressed against tools/coverage-baseline.json")
+            print("Coverage baseline OK")
+    for file, counters in sorted(modules.items()):
+        missed = sorted(line for line, hit in counters["lines"].items() if not hit)
+        if missed:
+            print(f"src/{file} (linhas sem execução):", *missed)
 
 
 if __name__ == "__main__":
