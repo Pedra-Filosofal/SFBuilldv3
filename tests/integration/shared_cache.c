@@ -307,7 +307,17 @@ static void disagreement(const char *cache) {
     check("result", "third");
     assert(events.warnings);
     leave();
-    puts("Shared conflict: inconsistent forced results quarantined before a third cold build OK");
+    enter("conflict-four");
+    r.mode = SF_BUILD;
+    r.shared.read_only = false;
+    events.warnings = 0;
+    put("hidden", "fourth");
+    expect(sf_build(&cfg, r), 1, 0, 0);
+    check("result", "fourth");
+    assert(events.warnings);
+    leave();
+    puts("Shared conflict: inconsistent forced results quarantined before a third cold build and "
+         "a later publication stays blocked OK");
 }
 int main(void) {
     char *dir = sf_cwd();

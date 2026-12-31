@@ -1806,6 +1806,20 @@ static bool sf_priv_win_move(const char *a, const char *b, DWORD flags) {
 static bool sf_priv_replace(const char *a, const char *b) {
     return sf_priv_win_move(a, b, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 }
+/* ReplaceFileW atomically swaps a running image and keeps the previous one
+   in backup; unlike two MoveFileExW calls, a crash cannot hide both names. */
+#ifdef SF_BUILD_CLI
+static bool sf_priv_replace_image(const char *image, const char *replacement, const char *backup) {
+    sf_priv_Wide a = {0}, b = {0}, c = {0};
+    bool ok = sf_priv_wide(&a, image) && sf_priv_wide(&b, replacement) &&
+              sf_priv_wide(&c, backup) &&
+              ReplaceFileW(a.value, b.value, c.value, REPLACEFILE_WRITE_THROUGH, NULL, NULL) != 0;
+    sf_priv_wide_free(&a);
+    sf_priv_wide_free(&b);
+    sf_priv_wide_free(&c);
+    return ok;
+}
+#endif
 
 static int sf_priv_temp(char *p) {
     size_t n = strlen(p);
@@ -1817,6 +1831,14 @@ static int sf_priv_temp(char *p) {
         sf_priv_Wide w;
         if (!sf_priv_wide(&w, p))
             return -1;
+        /* A directory occupying the generated name (for example a staged
+           tree) makes _wopen fail with something other than EEXIST. Treat any
+           existing path as a collision and try the next suffix. */
+        DWORD present = GetFileAttributesW(w.value);
+        if (present != INVALID_FILE_ATTRIBUTES) {
+            sf_priv_wide_free(&w);
+            continue;
+        }
         int fd = _wopen(w.value, _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_NOINHERIT,
                         _S_IREAD | _S_IWRITE);
         sf_priv_wide_free(&w);
@@ -3583,6 +3605,13 @@ static void sfz_claims_clear(const char *state) {
     sfz_remove(path);
     free(path);
 }
+/* A clean may proceed only for products already owned by accepted history. */
+static bool sfz_claims_cleanable(const sfz_Claims *claims, const sfz_History *history) {
+    for (size_t i = 0; i < claims->names.n; i++)
+        if (!sfz_previous(history, claims->names.v[i]))
+            return false;
+    return true;
+}
 static void sfz_graph_free(sfz_Graph *g) {
     free(g->producer.v);
     if (g->declared) {
@@ -5101,27 +5130,51 @@ static bool sfz_publish_hint(const SF_Context *ctx, size_t i, SF_Digest key,
 }
 /* Only the small compare/publish operation takes a writer lock. CAS copies,
    independent key stripes, and readers do not wait for it. */
+typedef enum {
+    SFZ_MANIFEST_WRITE,
+    SFZ_MANIFEST_KEEP,
+    SFZ_MANIFEST_BLOCKED,
+    SFZ_MANIFEST_QUARANTINE
+} sfz_ManifestAction;
+static sfz_ManifestAction sfz_manifest_action(bool contested, bool old, bool same) {
+    if (contested)
+        return SFZ_MANIFEST_BLOCKED;
+    if (!old)
+        return SFZ_MANIFEST_WRITE;
+    return same ? SFZ_MANIFEST_KEEP : SFZ_MANIFEST_QUARANTINE;
+}
 static bool sfz_publish_manifest(const SF_Context *ctx, size_t i, SF_Digest key,
                                  const sfz_Artifact *items) {
     int fd = sfz_store_lock(ctx, key);
     if (fd < 0)
         return false;
-    bool ok = sfz_uncontested(ctx, i, key);
-    if (ok) {
-        size_t n = ctx->graph->first[i + 1] - ctx->graph->first[i];
-        sfz_Artifact *old = sf_priv_zero(n, sizeof *old);
-        if (sfz_manifest_load(ctx, i, key, old)) {
-            for (size_t j = 0; j < n; j++)
-                if (!sfz_equal(old[j].product, items[j].product) ||
-                    !sfz_equal(old[j].content, items[j].content) || old[j].mode != items[j].mode) {
-                    sfz_quarantine(ctx, i, key);
-                    ok = false;
-                    break;
-                }
-        } else
-            ok = sfz_record_write(ctx, i, key, items, NULL);
-        free(old);
+    size_t n = ctx->graph->first[i + 1] - ctx->graph->first[i];
+    bool contested = !sfz_uncontested(ctx, i, key), have = false, same = false;
+    sfz_Artifact *old = NULL;
+    if (!contested) {
+        old = sf_priv_zero(n, sizeof *old);
+        have = sfz_manifest_load(ctx, i, key, old);
+        same = have;
+        for (size_t j = 0; same && j < n; j++)
+            if (!sfz_equal(old[j].product, items[j].product) ||
+                !sfz_equal(old[j].content, items[j].content) || old[j].mode != items[j].mode)
+                same = false;
     }
+    bool ok = false;
+    switch (sfz_manifest_action(contested, have, same)) {
+    case SFZ_MANIFEST_WRITE:
+        ok = sfz_record_write(ctx, i, key, items, NULL);
+        break;
+    case SFZ_MANIFEST_KEEP:
+        ok = true;
+        break;
+    case SFZ_MANIFEST_QUARANTINE:
+        sfz_quarantine(ctx, i, key);
+        break;
+    case SFZ_MANIFEST_BLOCKED:
+        break;
+    }
+    free(old);
     sf_priv_close(fd);
     return ok;
 }
@@ -7258,13 +7311,10 @@ static SF_Report sfz_session(const SF_Config *cfg, SF_Request request, const SF_
             goto end;
         }
         ctx.claims = &claims.index;
-        if (r->mode == SF_CLEAN) {
-            for (size_t i = 0; i < claims.names.n; i++)
-                if (!sfz_previous(&history, claims.names.v[i])) {
-                    sfz_error(r, SF_DIAG_CHECKPOINT, SIZE_MAX, cfg->state,
-                              "interrupted products remain; run a build before clean");
-                    goto end;
-                }
+        if (r->mode == SF_CLEAN && !sfz_claims_cleanable(&claims, &history)) {
+            sfz_error(r, SF_DIAG_CHECKPOINT, SIZE_MAX, cfg->state,
+                      "interrupted products remain; run a build before clean");
+            goto end;
         }
     }
     if (!sfz_ownership(&ctx))
@@ -8921,13 +8971,10 @@ static bool sfz_compile_recipe(const SF_Recipe *recipe, const char *image, const
         char *backup = sf_arena_join(&a, dir, leaf);
         sf_priv_Stat prior;
         ok = sf_mkdirs(dir) && sfz_product(backup, &prior) != SF_ERROR &&
-             sf_priv_replace(image, backup);
-        if (ok && !sf_priv_win_move(temp, image, 0)) {
-            if (!sf_priv_win_move(backup, image, 0))
-                sfz_error(r, SF_DIAG_OPERATION, SIZE_MAX, backup,
-                          "restore the previous driver from this backup");
-            ok = false;
-        }
+             sf_priv_replace_image(image, temp, backup);
+        if (!ok)
+            sfz_error(r, SF_DIAG_OPERATION, SIZE_MAX, backup,
+                      "replace the recipe image and keep this backup");
 #else
         ok = sf_priv_replace(temp, image);
 #endif

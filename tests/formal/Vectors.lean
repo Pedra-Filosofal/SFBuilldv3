@@ -130,6 +130,29 @@ def cleanCase (n : Nat) :=
   let xs := [n % 3, n / 3]
   (clean xs).foldr (fun v k => v + 4*k) 0 + (if xs.contains 2 then 16 else 0)
 
+def inflightCase (n : Nat) : Nat :=
+  if n / 8 != 0 then 0 else
+    match inflightValid (n % 8) with
+    | some xs => 1 + xs.length
+    | none => 0
+
+def inflightCleanCase (n : Nat) : Nat :=
+  if inflightCleanable (n % 8) (n / 8 % 8) then 1 else 0
+
+def inflightWantCase (n : Nat) : Nat :=
+  let mask := if n == 0 then 7 else n % 8
+  1 + (mask.testBit 0).toNat + (mask.testBit 1).toNat + (mask.testBit 2).toNat
+
+def quarantineCase (n : Nat) : Nat :=
+  manifestCode (manifestAction (bit n 0) (bit n 1) (bit n 2))
+
+def laterCase (n : Nat) : Nat :=
+  let sa : Int := Int.ofNat (n % 4) - 1
+  let na : Int := Int.ofNat ((n / 4) % 4) - 1
+  let sb : Int := Int.ofNat ((n / 16) % 4) - 1
+  let nb : Int := Int.ofNat ((n / 64) % 4) - 1
+  if later (sa, na) (sb, nb) then 1 else 0
+
 def sessionCase (n : Nat) :=
   let member := fun i => (⟨true,true,(bit n 0).toNat,(bit n i).toNat⟩,good.2)
   let fast := bit n 5
@@ -168,6 +191,11 @@ def main : IO Unit := do
   emit "claim" 128 claimCase
   emit "diagnosis" 25 diagnosisCase
   emit "clean" 9 cleanCase
+  emit "inflight" 1024 inflightCase
+  emit "inflight_clean" 64 inflightCleanCase
+  emit "inflight_want" 8 inflightWantCase
+  emit "quarantine" 8 quarantineCase
+  emit "later" 256 laterCase
   emit "session" 64 sessionCase
   emit "release" 16 releaseCase
   emit "host" 256 hostCase

@@ -110,6 +110,13 @@ static void sfz_claims_clear(const char *state) {
     sfz_remove(path);
     free(path);
 }
+/* A clean may proceed only for products already owned by accepted history. */
+static bool sfz_claims_cleanable(const sfz_Claims *claims, const sfz_History *history) {
+    for (size_t i = 0; i < claims->names.n; i++)
+        if (!sfz_previous(history, claims->names.v[i]))
+            return false;
+    return true;
+}
 static void sfz_graph_free(sfz_Graph *g) {
     free(g->producer.v);
     if (g->declared) {

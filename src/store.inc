@@ -284,27 +284,51 @@ static bool sfz_publish_hint(const SF_Context *ctx, size_t i, SF_Digest key,
 }
 /* Only the small compare/publish operation takes a writer lock. CAS copies,
    independent key stripes, and readers do not wait for it. */
+typedef enum {
+    SFZ_MANIFEST_WRITE,
+    SFZ_MANIFEST_KEEP,
+    SFZ_MANIFEST_BLOCKED,
+    SFZ_MANIFEST_QUARANTINE
+} sfz_ManifestAction;
+static sfz_ManifestAction sfz_manifest_action(bool contested, bool old, bool same) {
+    if (contested)
+        return SFZ_MANIFEST_BLOCKED;
+    if (!old)
+        return SFZ_MANIFEST_WRITE;
+    return same ? SFZ_MANIFEST_KEEP : SFZ_MANIFEST_QUARANTINE;
+}
 static bool sfz_publish_manifest(const SF_Context *ctx, size_t i, SF_Digest key,
                                  const sfz_Artifact *items) {
     int fd = sfz_store_lock(ctx, key);
     if (fd < 0)
         return false;
-    bool ok = sfz_uncontested(ctx, i, key);
-    if (ok) {
-        size_t n = ctx->graph->first[i + 1] - ctx->graph->first[i];
-        sfz_Artifact *old = sf_priv_zero(n, sizeof *old);
-        if (sfz_manifest_load(ctx, i, key, old)) {
-            for (size_t j = 0; j < n; j++)
-                if (!sfz_equal(old[j].product, items[j].product) ||
-                    !sfz_equal(old[j].content, items[j].content) || old[j].mode != items[j].mode) {
-                    sfz_quarantine(ctx, i, key);
-                    ok = false;
-                    break;
-                }
-        } else
-            ok = sfz_record_write(ctx, i, key, items, NULL);
-        free(old);
+    size_t n = ctx->graph->first[i + 1] - ctx->graph->first[i];
+    bool contested = !sfz_uncontested(ctx, i, key), have = false, same = false;
+    sfz_Artifact *old = NULL;
+    if (!contested) {
+        old = sf_priv_zero(n, sizeof *old);
+        have = sfz_manifest_load(ctx, i, key, old);
+        same = have;
+        for (size_t j = 0; same && j < n; j++)
+            if (!sfz_equal(old[j].product, items[j].product) ||
+                !sfz_equal(old[j].content, items[j].content) || old[j].mode != items[j].mode)
+                same = false;
     }
+    bool ok = false;
+    switch (sfz_manifest_action(contested, have, same)) {
+    case SFZ_MANIFEST_WRITE:
+        ok = sfz_record_write(ctx, i, key, items, NULL);
+        break;
+    case SFZ_MANIFEST_KEEP:
+        ok = true;
+        break;
+    case SFZ_MANIFEST_QUARANTINE:
+        sfz_quarantine(ctx, i, key);
+        break;
+    case SFZ_MANIFEST_BLOCKED:
+        break;
+    }
+    free(old);
     sf_priv_close(fd);
     return ok;
 }

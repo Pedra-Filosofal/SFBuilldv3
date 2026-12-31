@@ -38,9 +38,11 @@ static bool hit(enum Point p) {
    so no cleanup handler or rollback path can run. They are separate from the
    recoverable fault counters above and are selected only by the test driver. */
 enum CrashPoint { CRASH_WRITE, CRASH_WROTE, CRASH_CLOSE, CRASH_CLOSED, CRASH_MOVE, CRASH_MOVED,
-                  CRASH_ROLLBACK_MOVE, CRASH_ROLLBACK_MOVED, CRASH_POINT_COUNT };
+                  CRASH_ROLLBACK_MOVE, CRASH_ROLLBACK_MOVED, CRASH_SPAWNED, CRASH_WAIT,
+                  CRASH_REMOVE, CRASH_REMOVED, CRASH_POINT_COUNT };
 static const char *const crash_names[] = {"write", "wrote", "close", "closed", "move", "moved",
-                                          "rollback-move", "rollback-moved"};
+                                          "rollback-move", "rollback-moved", "spawned", "wait",
+                                          "remove", "removed"};
 static size_t crash_calls[CRASH_POINT_COUNT], crash_nth;
 static enum CrashPoint crash_selected = CRASH_POINT_COUNT;
 static void abrupt(void) {
@@ -108,13 +110,52 @@ static BOOL crash_move(LPCWSTR from, LPCWSTR to, DWORD flags) {
     return result;
 }
 #define MoveFileExW(...) crash_move(__VA_ARGS__)
-#define CreateProcessW(...)                                                                        \
-    (hit(SPAWN) ? (SetLastError(ERROR_NOT_ENOUGH_MEMORY), FALSE) : CreateProcessW(__VA_ARGS__))
+#ifdef SF_BUILD_CLI
+static BOOL crash_replace_file(LPCWSTR image, LPCWSTR replacement, LPCWSTR backup, DWORD flags,
+                               LPVOID context, LPVOID reserved) {
+    crash_point(CRASH_MOVE);
+    BOOL result = ReplaceFileW(image, replacement, backup, flags, context, reserved);
+    if (result)
+        crash_point(CRASH_MOVED);
+    return result;
+}
+#define ReplaceFileW(...) crash_replace_file(__VA_ARGS__)
+#endif
+static BOOL crash_create_process(LPCWSTR application, LPWSTR command,
+                                 LPSECURITY_ATTRIBUTES process_attributes,
+                                 LPSECURITY_ATTRIBUTES thread_attributes, BOOL inherit,
+                                 DWORD flags, LPVOID environment, LPCWSTR directory,
+                                 LPSTARTUPINFOW startup, LPPROCESS_INFORMATION information) {
+    if (hit(SPAWN)) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    BOOL result = CreateProcessW(application, command, process_attributes, thread_attributes,
+                                 inherit, flags, environment, directory, startup, information);
+    if (result)
+        crash_point(CRASH_SPAWNED);
+    return result;
+}
+#define CreateProcessW(...) crash_create_process(__VA_ARGS__)
+static DWORD crash_wait_object(HANDLE handle, DWORD milliseconds) {
+    crash_point(CRASH_WAIT);
+    return WaitForSingleObject(handle, milliseconds);
+}
+#define WaitForSingleObject(...) crash_wait_object(__VA_ARGS__)
 #define GetExitCodeProcess(...)                                                                    \
     (hit(WAIT) ? (SetLastError(ERROR_INVALID_HANDLE), FALSE) : GetExitCodeProcess(__VA_ARGS__))
+static BOOL crash_delete_file(LPCWSTR path) {
+    crash_point(CRASH_REMOVE);
+    BOOL result = DeleteFileW(path);
+    if (result)
+        crash_point(CRASH_REMOVED);
+    return result;
+}
+#define DeleteFileW(...) crash_delete_file(__VA_ARGS__)
 #else
 /* Lose one status only after reaping the child. No orphan on test failure. */
 static pid_t wait_status(pid_t pid, int *status, int flags) {
+    crash_point(CRASH_WAIT);
     pid_t result = waitpid(pid, status, flags);
     if (result > 0 && hit(WAIT)) {
         errno = ECHILD;
@@ -133,8 +174,26 @@ static int crash_rename(const char *from, const char *to) {
 }
 #define rename(a, b) crash_rename((a), (b))
 #define read(...) (hit(BYTES) ? -1 : read(__VA_ARGS__))
-#define posix_spawnp(...) (hit(SPAWN) ? EAGAIN : posix_spawnp(__VA_ARGS__))
+static int crash_spawnp(pid_t *pid, const char *file, const posix_spawn_file_actions_t *actions,
+                        const posix_spawnattr_t *attributes, char *const argv[],
+                        char *const envp[]) {
+    if (hit(SPAWN))
+        return EAGAIN;
+    int result = posix_spawnp(pid, file, actions, attributes, argv, envp);
+    if (!result)
+        crash_point(CRASH_SPAWNED);
+    return result;
+}
+#define posix_spawnp(...) crash_spawnp(__VA_ARGS__)
 #define waitpid wait_status
+static int crash_unlink(const char *path) {
+    crash_point(CRASH_REMOVE);
+    int result = unlink(path);
+    if (!result)
+        crash_point(CRASH_REMOVED);
+    return result;
+}
+#define unlink(path) crash_unlink(path)
 #endif
 #define SF_BUILD_IMPLEMENTATION
 #include "sf_build_v3.h"
@@ -146,11 +205,15 @@ static int crash_rename(const char *from, const char *to) {
 #ifdef _WIN32
 #undef _read
 #undef MoveFileExW
+#undef ReplaceFileW
 #undef CreateProcessW
+#undef WaitForSingleObject
 #undef GetExitCodeProcess
+#undef DeleteFileW
 #else
 #undef rename
 #undef read
 #undef posix_spawnp
 #undef waitpid
+#undef unlink
 #endif

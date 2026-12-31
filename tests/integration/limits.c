@@ -1,0 +1,319 @@
+/* Numeric and operating-system limits at the public build boundary. */
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+#define SF_BUILD_IMPLEMENTATION
+#include "sf_build_v3.h"
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
+static void put(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    assert(f && fputs(text, f) >= 0 && !fclose(f));
+}
+static void expect(const char *path, const char *text) {
+    FILE *f = fopen(path, "rb");
+    assert(f);
+    char buf[256] = {0};
+    size_t n = strlen(text);
+    assert(n < sizeof buf && fread(buf, 1, sizeof buf - 1, f) == n && !strcmp(buf, text));
+    assert(!fclose(f));
+}
+static bool exists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (f)
+        fclose(f);
+    return f != NULL;
+}
+static void copy(const char *in, const char *out) {
+    FILE *a = fopen(in, "rb"), *b = fopen(out, "wb");
+    assert(a && b);
+    int c;
+    while ((c = fgetc(a)) != EOF)
+        assert(fputc(c, b) != EOF);
+    assert(!ferror(a) && !fclose(a) && !fclose(b));
+}
+static SF_Report copy_build(const char *self, const char *state, const char *extra_env) {
+    const char *environment[] = {"PATH", "SF3_BOUND", "SF3_HUGE", NULL};
+    SF_Task task = {.output = "out",
+                    .inputs = SF_ARGS("input"),
+                    .argv = SF_ARGS(self, "copy", "input", "{out}")};
+    SF_Config cfg = {.state = state,
+                     .tasks = &task,
+                     .count = 1,
+                     .environment = extra_env ? environment : SF_ARGS("PATH")};
+    return sf_build(&cfg, (SF_Request){.jobs = 1});
+}
+static void read_tail(const char *path, char *buf, size_t size) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        buf[0] = 0;
+        return;
+    }
+    size_t n = fread(buf, 1, size - 1, f);
+    buf[n] = 0;
+    fclose(f);
+}
+static int limit_child(const char *self, const char *text) {
+    size_t limit = (size_t)strtoull(text, NULL, 10);
+    /* Allocate the command argument before applying the limit so the test
+       observes the engine's allocation failure, not our own. */
+    const size_t huge_size = 32u * 1024u * 1024u;
+    char *huge = malloc(huge_size + 1);
+    assert(huge);
+    memset(huge, 'x', huge_size);
+    huge[huge_size] = 0;
+#ifdef _WIN32
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (!job) {
+        fprintf(stderr, "cannot set limit: job\n");
+        return 97;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
+    memset(&info, 0, sizeof info);
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    info.ProcessMemoryLimit = limit;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof info) ||
+        !AssignProcessToJobObject(job, GetCurrentProcess())) {
+        fprintf(stderr, "cannot set limit: %lu\n", (unsigned long)GetLastError());
+        return 97;
+    }
+#else
+    struct rlimit r = {(rlim_t)limit, (rlim_t)limit};
+    if (setrlimit(RLIMIT_AS, &r)) {
+        fprintf(stderr, "cannot set limit: %s\n", strerror(errno));
+        return 97;
+    }
+#endif
+    SF_Task task = {.output = "out",
+                    .inputs = SF_ARGS("input"),
+                    .argv = SF_ARGS(self, "copy", "input", "{out}", huge)};
+    SF_Config cfg = {.state = "state", .tasks = &task, .count = 1,
+                     .environment = SF_ARGS("PATH")};
+    SF_Report report = sf_build(&cfg, (SF_Request){.jobs = 1});
+    free(huge);
+    return report.result == SF_ERROR ? 1 : 0;
+}
+static void huge_argv(const char *self) {
+    assert(sf_mkdirs("huge-argv") && sf_chdir("huge-argv"));
+    put("input", "data");
+    const size_t size = 4u * 1024u * 1024u;
+    char *huge = malloc(size + 1);
+    assert(huge);
+    memset(huge, 'x', size);
+    huge[size] = 0;
+    const char *argv[] = {self, "copy", "input", huge, "{out}", NULL};
+    SF_Task task = {.output = "out",
+                    .inputs = SF_ARGS("input"),
+                    .argv = argv};
+    SF_Config cfg = {.state = "state", .tasks = &task, .count = 1,
+                     .environment = SF_ARGS("PATH")};
+    SF_Report report = sf_build(&cfg, (SF_Request){.jobs = 1});
+    assert(report.result == SF_ERROR && !exists("out"));
+    free(huge);
+    report = copy_build(self, "state", NULL);
+    assert(report.result == SF_EXECUTED);
+    expect("out", "data");
+    puts("Limits: oversized argv fails cleanly before publication and recovers OK");
+}
+static void environment_limits(const char *self) {
+    assert(sf_mkdirs("environment") && sf_chdir("environment"));
+    put("input", "data");
+    char *huge = malloc(32768);
+    assert(huge);
+#ifdef _WIN32
+    memset(huge, 'x', 32766);
+    huge[32766] = 0;
+    assert(sf_env_set("SF3_BOUND", huge));
+    SF_Report report = copy_build(self, "state", "bound");
+    assert(report.result == SF_EXECUTED);
+    expect("out", "data");
+    huge[32766] = 'x';
+    huge[32767] = 0;
+    assert(!sf_env_set("SF3_BOUND", huge));
+    assert(sf_env_set("SF3_BOUND", ""));
+    report = copy_build(self, "state", NULL);
+    assert(report.result == SF_EXECUTED);
+    expect("out", "data");
+    puts("Limits: Windows environment variable boundary (32766 accepted, 32767 refused) OK");
+#else
+    const size_t size = 4u * 1024u * 1024u;
+    free(huge);
+    huge = malloc(size + 1);
+    assert(huge);
+    memset(huge, 'x', size);
+    huge[size] = 0;
+    assert(sf_env_set("SF3_HUGE", huge));
+    SF_Report report = copy_build(self, "state", "huge");
+    assert(report.result == SF_ERROR && !exists("out"));
+    assert(sf_env_set("SF3_HUGE", ""));
+    free(huge);
+    report = copy_build(self, "state", NULL);
+    assert(report.result == SF_EXECUTED);
+    expect("out", "data");
+    puts("Limits: oversized environment fails cleanly before publication and recovers OK");
+#endif
+}
+static void checkpoint_limits(const char *self) {
+    assert(sf_mkdirs("checkpoints") && sf_chdir("checkpoints"));
+    put("input", "data");
+    const size_t limit = 64u * 1024u * 1024u;
+    const char *states[] = {"over", "exact"};
+    for (size_t i = 0; i < 2; i++) {
+        char dir[256], path[512];
+        snprintf(dir, sizeof dir, "%s", states[i]);
+        assert(sf_mkdirs(dir));
+        snprintf(path, sizeof path, "%s/history.sf3", dir);
+        FILE *f = fopen(path, "wb");
+        assert(f);
+        if (i == 0) {
+            assert(!fseek(f, (long)limit, SEEK_SET) && fputc(0, f) != EOF);
+        } else {
+            assert(!fseek(f, (long)(limit - 1), SEEK_SET) && fputc(0, f) != EOF);
+        }
+        assert(!fclose(f));
+        SF_Report report = copy_build(self, dir, NULL);
+        assert(report.result == SF_ERROR && !exists("out"));
+        FILE *check = fopen(path, "rb");
+        assert(check && !fseek(check, 0, SEEK_END));
+        long long size = (long long)ftell(check);
+        assert(size == (long long)(i ? limit : limit + 1));
+        fclose(check);
+    }
+    for (unsigned n = 1000000; n <= 1000001; n++) {
+        char dir[64], path[128];
+        snprintf(dir, sizeof dir, "count-%u", n);
+        assert(sf_mkdirs(dir));
+        snprintf(path, sizeof path, "%s/history.sf3", dir);
+        unsigned char bytes[52] = {0};
+        memcpy(bytes, "SF3H\001\0\0\0", 8);
+        bytes[8] = (unsigned char)n;
+        bytes[9] = (unsigned char)(n >> 8);
+        bytes[10] = (unsigned char)(n >> 16);
+        bytes[11] = (unsigned char)(n >> 24);
+        FILE *f = fopen(path, "wb");
+        assert(f && fwrite(bytes, 1, sizeof bytes, f) == sizeof bytes && !fclose(f));
+        SF_Report report = copy_build(self, dir, NULL);
+        assert(report.result == SF_ERROR && !exists("out"));
+    }
+    SF_Report report = copy_build(self, "ok", NULL);
+    assert(report.result == SF_EXECUTED);
+    expect("out", "data");
+    puts("Limits: 64 MiB checkpoint boundary and 1,000,000-count boundary are rejected safely OK");
+}
+static void memory_limit(const char *self) {
+    assert(sf_mkdirs("memory-limit") && sf_chdir("memory-limit"));
+#ifdef __APPLE__
+    puts("Limits: external memory limit skipped on macOS (RLIMIT_AS is not reliable there)");
+    return;
+#endif
+    static const size_t limits[] = {64u << 20};
+    bool observed = false, skipped = false;
+    for (size_t i = 0; i < sizeof limits / sizeof *limits && !observed; i++) {
+        char dir[64];
+        snprintf(dir, sizeof dir, "attempt-%zu", i);
+        assert(sf_mkdirs(dir) && sf_chdir(dir));
+        put("input", "data");
+        char text[32];
+        snprintf(text, sizeof text, "%zu", limits[i]);
+        char *argv[] = {(char *)self, "limit", text, NULL};
+        SF_Command command = {.argv = argv, .out = "limit-out", .err = "limit-log"};
+        SF_Process process = {0};
+        assert(sf_process_start(&command, &process));
+        int code = -1;
+        assert(sf_process_wait(&process, &code));
+        char log[4096];
+        read_tail("limit-log", log, sizeof log);
+        if (strstr(log, "cannot set limit")) {
+            skipped = true;
+            assert(sf_chdir(".."));
+            continue;
+        }
+        if (code == 0) {
+            assert(exists("out"));
+            assert(sf_chdir(".."));
+            continue;
+        }
+        if (code == 1 && strstr(log, "out of memory")) {
+            observed = true;
+            SF_Report report = copy_build(self, "state", NULL);
+            assert(report.result == SF_EXECUTED);
+            expect("out", "data");
+            report = copy_build(self, "state", NULL);
+            assert(report.result == SF_REUSED && !report.started);
+            assert(sf_chdir(".."));
+            break;
+        }
+        fprintf(stderr, "memory limit %zu exited %d: %s\n", limits[i], code, log);
+        assert(false);
+    }
+    if (skipped && !observed) {
+        puts("Limits: external memory limit skipped (cannot assign Job Object or setrlimit)");
+        return;
+    }
+    assert(observed);
+    puts("Limits: external Job Object/RLIMIT_AS OOM is fatal and the next build recovers OK");
+}
+#ifndef _WIN32
+static void emfile(const char *self) {
+    assert(sf_mkdirs("emfile") && sf_chdir("emfile"));
+    put("input", "data");
+    struct rlimit old;
+    assert(!getrlimit(RLIMIT_NOFILE, &old));
+    if (old.rlim_cur <= 4) {
+        puts("Limits: EMFILE skipped (RLIMIT_NOFILE is already very low)");
+        return;
+    }
+    struct rlimit low = old;
+    low.rlim_cur = 4;
+    if (setrlimit(RLIMIT_NOFILE, &low)) {
+        puts("Limits: EMFILE skipped (cannot lower RLIMIT_NOFILE)");
+        return;
+    }
+    SF_Report report = copy_build(self, "state", NULL);
+    assert(!setrlimit(RLIMIT_NOFILE, &old));
+    assert(report.result == SF_ERROR && !exists("out"));
+    report = copy_build(self, "state", NULL);
+    assert(report.result == SF_EXECUTED);
+    expect("out", "data");
+    puts("Limits: EMFILE at a low descriptor limit fails cleanly and recovers OK");
+}
+#endif
+
+int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "copy")) {
+        copy(argv[2], argv[3]);
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "limit"))
+        return limit_child(argv[0], argv[2]);
+    assert(argc == 1);
+    char *self = sf_executable_path(argv[0]);
+    assert(self);
+    huge_argv(self);
+    assert(sf_chdir(".."));
+    environment_limits(self);
+    assert(sf_chdir(".."));
+    checkpoint_limits(self);
+    assert(sf_chdir(".."));
+    memory_limit(self);
+    assert(sf_chdir(".."));
+#ifndef _WIN32
+    emfile(self);
+    assert(sf_chdir(".."));
+#endif
+    free(self);
+    puts("Limits edge cases OK");
+    return 0;
+}

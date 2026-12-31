@@ -282,4 +282,44 @@ theorem pinned_admissible (s : String) (ident opt : Bool) :
     pinned s ident opt → validHost s ∧ ident ∧ ¬opt := by
   simp [pinned, and_assoc]
 
+-- In-flight ownership journal: the valid list patterns and the clean guard.
+-- Path bytes, sort order and checksum are checked by the C conformance cases.
+def inflightValid (pattern : Nat) : Option (List String) :=
+  match pattern with
+  | 1 => some ["a"]
+  | 2 => some ["a", "z"]
+  | 3 => some ["a", "m", "z"]
+  | _ => none
+
+def inflightCleanable (claims history : Nat) : Bool :=
+  (List.range 3).all fun i => !(claims.testBit i) || history.testBit i
+
+-- Conflict marker, existing manifest and differing contents decide the
+-- disposition of a shared-cache manifest. The order matches the C enum.
+inductive ManifestAction where
+  | write | keep | blocked | quarantine
+  deriving DecidableEq
+
+def manifestAction (contested old same : Bool) : ManifestAction :=
+  if contested then .blocked
+  else if !old then .write
+  else if same then .keep else .quarantine
+
+def manifestCode : ManifestAction → Nat
+  | .write => 0
+  | .keep => 1
+  | .blocked => 2
+  | .quarantine => 3
+
+-- Lexicographic timestamp order, compared exactly like sfz_later.
+def later (a b : Int × Int) : Bool :=
+  a.1 > b.1 || (a.1 == b.1 && a.2 > b.2)
+
+theorem later_iff (a b : Int × Int) :
+    later a b = true ↔ a.1 > b.1 ∨ (a.1 = b.1 ∧ a.2 > b.2) := by
+  simp [later]
+
+theorem later_irrefl (a : Int × Int) : later a a = false := by
+  simp [later]
+
 end SFBuild

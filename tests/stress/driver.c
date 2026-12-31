@@ -1,13 +1,51 @@
 #include "faults.h"
 #include <assert.h>
+#ifndef _WIN32
+#include <time.h>
+#endif
 
 static bool cancelled, rollback;
 static size_t active, peak, errors, warnings, accepts, commits;
 static size_t event_accepts, event_commits, crash_event_nth;
 static int crash_event = -1;
+static const char *cancel_marker, *commit_gate, *start_go;
+static void tick(void) {
+#ifdef _WIN32
+    Sleep(10);
+#else
+    nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL);
+#endif
+}
+static bool wait_for_file(const char *path) {
+    for (int i = 0; i < 6000; i++) {
+        FILE *f = fopen(path, "rb");
+        if (f) {
+            fclose(f);
+            return true;
+        }
+        tick();
+    }
+    return false;
+}
 static bool stop(void *user) {
     (void)user;
+    if (cancel_marker) {
+        FILE *f = fopen(cancel_marker, "rb");
+        if (f) {
+            fclose(f);
+            cancelled = true;
+        }
+    }
     return cancelled;
+}
+static bool confirm_all(void *user, const char *ticket) {
+    size_t *seen = user;
+    FILE *f = fopen(ticket, "rb");
+    if (!f)
+        return false;
+    fclose(f);
+    (*seen)++;
+    return true;
 }
 static void event(void *user, const SF_Event *e) {
     (void)user;
@@ -39,6 +77,16 @@ static void event(void *user, const SF_Event *e) {
         event_commits++;
         if ((int)e->kind == crash_event && event_commits == crash_event_nth)
             abrupt();
+        /* A paused commit happens after history publication and before local
+           cache copies and shared publication. It lets another process publish
+           the same key first, making the conflict deterministic. */
+        if (commit_gate) {
+            FILE *ready = fopen(commit_gate, "wb");
+            assert(ready && !fclose(ready));
+            char go[4096];
+            snprintf(go, sizeof go, "%s.go", commit_gate);
+            assert(wait_for_file(go));
+        }
     } else if (e->kind == SF_EV_ERROR || e->kind == SF_EV_WARNING) {
         errors += e->kind == SF_EV_ERROR;
         warnings += e->kind == SF_EV_WARNING;
@@ -55,24 +103,45 @@ int main(int argc, char **argv) {
     SF_Output pair[] = {{"out/p", SF_FILE}, {"out/q", SF_FILE}};
     /* Reverse declaration order, a multi-output producer, two independent
        roots, a changing dependency and a discovered header. */
-    SF_Task tasks[] = {{.output = "out/final",
-                        .inputs = SF_ARGS("out/join", "out/q"),
-                        .argv = SF_ARGS(worker, "F", "{out}", "out/join", "out/q")},
+    SF_Task normal[] = {{.output = "out/final",
+                         .inputs = SF_ARGS("out/join", "out/q"),
+                         .argv = SF_ARGS(worker, "F", "{out}", "out/join", "out/q")},
+                        {.output = "out/join",
+                         .inputs = SF_ARGS("out/p", extra),
+                         .argv = SF_ARGS(worker, "J", "{out}", "out/p", extra)},
+                        {.outputs = pair,
+                         .output_count = 2,
+                         .inputs = SF_ARGS("src/left", "src/selector"),
+                         .argv = SF_ARGS(worker, "pair", "{out}", "{out:1}", "{dep}"),
+                         .policy.discovery = SF_DEP_GNU},
+                        {.output = "out/right",
+                         .inputs = SF_ARGS("src/right"),
+                         .argv = SF_ARGS(worker, flavor, "{out}", "src/right")}};
+    SF_Task kinds[] = {{.output = "out/tree",
+                        .policy = {.publication = SF_TREE},
+                        .inputs = SF_ARGS("src/seed"),
+                        .argv = SF_ARGS(worker, "tree", "{out}", "src/seed")},
+                       {.output = "out/prog",
+                        .policy = {.publication = SF_PROGRAM},
+                        .inputs = SF_ARGS("src/seed"),
+                        .argv = SF_ARGS(worker, "prog", "{out}", "src/seed")},
                        {.output = "out/join",
-                        .inputs = SF_ARGS("out/p", extra),
-                        .argv = SF_ARGS(worker, "J", "{out}", "out/p", extra)},
-                       {.outputs = pair,
-                        .output_count = 2,
-                        .inputs = SF_ARGS("src/left", "src/selector"),
-                        .argv = SF_ARGS(worker, "pair", "{out}", "{out:1}", "{dep}"),
-                        .policy.discovery = SF_DEP_GNU},
-                       {.output = "out/right",
-                        .inputs = SF_ARGS("src/right"),
-                        .argv = SF_ARGS(worker, flavor, "{out}", "src/right")}};
+                        .inputs = SF_ARGS("out/tree", "out/prog"),
+                        .argv = SF_ARGS(worker, "K", "{out}")}};
+    SF_Task conflict[] = {{.output = "out/conflict",
+                           .inputs = SF_ARGS("src/seed"),
+                           .argv = SF_ARGS(worker, "hidden", "{out}")}};
+    const char *workload = argc > 15 ? argv[15] : "";
+    bool kind_set = !strcmp(workload, "kinds");
+    bool conflict_set = !strcmp(workload, "conflict");
+    SF_Task *tasks = kind_set ? kinds : conflict_set ? conflict : normal;
+    size_t count = kind_set ? SF_COUNT_OF(kinds)
+                            : conflict_set ? SF_COUNT_OF(conflict)
+                                           : SF_COUNT_OF(normal);
     const char *empty[] = {NULL};
     SF_Config c = {.state = "db",
                    .tasks = tasks,
-                   .count = SF_COUNT_OF(tasks),
+                   .count = count,
                    .roots = SF_ARGS("src"),
                    .environment = empty};
     SF_Request r = {.jobs = (size_t)atoi(argv[5]),
@@ -87,7 +156,9 @@ int main(int argc, char **argv) {
                     .observer.emit = event,
                     .cancelled = stop};
     if (*argv[8])
-        r.shared = (SF_SharedCache){.directory = argv[8], .scope = "stress-v1"};
+        r.shared = (SF_SharedCache){.directory = argv[8],
+                                    .scope = "stress-v1",
+                                    .read_only = !strcmp(mode, "shared-ro")};
     for (size_t i = 0; i < POINT_COUNT; i++)
         if (!strcmp(argv[9], names[i]))
             selected = (enum Point)i;
@@ -114,13 +185,30 @@ int main(int argc, char **argv) {
         FILE *ready = fopen(argv[11], "wb");
         assert(ready && !fclose(ready));
     }
+    if (argc > 14)
+        cancel_marker = argv[14];
+    if (argc > 16 && *argv[16])
+        commit_gate = argv[16];
+    if (argc > 17 && *argv[17])
+        start_go = argv[17];
+    if (start_go && !wait_for_file(start_go)) {
+        fprintf(stderr, "start gate timed out\n");
+        return 98;
+    }
+    if (!strcmp(workload, "recover")) {
+        size_t seen = 0;
+        SF_Result result = sf_recover_remote("db", confirm_all, &seen);
+        printf("{\"result\":%d,\"confirmed\":%zu}\n", (int)result, seen);
+        return result == SF_ERROR ? 1 : 0;
+    }
     SF_Report q = sf_build(&c, r);
     assert(!active && peak <= r.jobs && commits == q.commits);
     printf("{\"result\":%d,\"started\":%zu,\"reused\":%zu,\"restored\":%zu,\"shared\":%zu,"
+           "\"stores\":%zu,\"misses\":%zu,"
            "\"commits\":%zu,\"accepts\":%zu,\"peak\":%zu,\"errors\":%zu,\"warnings\":%zu,"
            "\"failed\":%zu,\"injected\":%d,\"calls\":{",
-           (int)q.result, q.started, q.reused, q.restored, q.shared_hits, q.commits, accepts, peak,
-           errors, warnings, q.failed, injected);
+           (int)q.result, q.started, q.reused, q.restored, q.shared_hits, q.shared_stores,
+           q.shared_misses, q.commits, accepts, peak, errors, warnings, q.failed, injected);
     for (size_t i = 0; i < POINT_COUNT; i++)
         printf("%s\"%s\":%zu", i ? "," : "", names[i], calls[i]);
     printf("},\"crash_calls\":{");

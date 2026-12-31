@@ -989,6 +989,20 @@ static bool sf_priv_win_move(const char *a, const char *b, DWORD flags) {
 static bool sf_priv_replace(const char *a, const char *b) {
     return sf_priv_win_move(a, b, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 }
+/* ReplaceFileW atomically swaps a running image and keeps the previous one
+   in backup; unlike two MoveFileExW calls, a crash cannot hide both names. */
+#ifdef SF_BUILD_CLI
+static bool sf_priv_replace_image(const char *image, const char *replacement, const char *backup) {
+    sf_priv_Wide a = {0}, b = {0}, c = {0};
+    bool ok = sf_priv_wide(&a, image) && sf_priv_wide(&b, replacement) &&
+              sf_priv_wide(&c, backup) &&
+              ReplaceFileW(a.value, b.value, c.value, REPLACEFILE_WRITE_THROUGH, NULL, NULL) != 0;
+    sf_priv_wide_free(&a);
+    sf_priv_wide_free(&b);
+    sf_priv_wide_free(&c);
+    return ok;
+}
+#endif
 
 static int sf_priv_temp(char *p) {
     size_t n = strlen(p);
@@ -1000,6 +1014,14 @@ static int sf_priv_temp(char *p) {
         sf_priv_Wide w;
         if (!sf_priv_wide(&w, p))
             return -1;
+        /* A directory occupying the generated name (for example a staged
+           tree) makes _wopen fail with something other than EEXIST. Treat any
+           existing path as a collision and try the next suffix. */
+        DWORD present = GetFileAttributesW(w.value);
+        if (present != INVALID_FILE_ATTRIBUTES) {
+            sf_priv_wide_free(&w);
+            continue;
+        }
         int fd = _wopen(w.value, _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_NOINHERIT,
                         _S_IREAD | _S_IWRITE);
         sf_priv_wide_free(&w);

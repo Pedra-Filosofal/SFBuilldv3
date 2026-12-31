@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import random
 import shutil
+import signal
 import subprocess as sp
 import sys
 import tempfile
@@ -41,6 +42,38 @@ def products(d):
             if p.is_file() and not p.name.startswith(".sf-tmp.")}
 
 
+def kinds_workspace(d):
+    workspace(d)
+    (d / "src/seed").write_bytes(b"seed")
+    return d
+
+
+def kinds_products(d):
+    root = d / "out/tree"
+    tree = {}
+    if root.is_dir():
+        for p in sorted(root.rglob("*")):
+            if p.is_file() and ".sf-tmp." not in p.name:
+                tree[p.relative_to(root).as_posix()] = p.read_bytes()
+    prog = d / "out/prog"
+    join = d / "out/join"
+    return {"tree": tree, "prog": prog.read_bytes() if prog.is_file() else None,
+            "join": join.read_bytes() if join.is_file() else None}
+
+
+def kinds_expected(d):
+    seed = (d / "src/seed").read_bytes()
+    data = b"tree" + seed
+    return {"tree": {"a": data, "sub/b": data}, "prog": b"prog" + seed, "join": b"K"}
+
+
+def conflict_workspace(d, hidden):
+    workspace(d)
+    (d / "src/seed").write_bytes(b"seed")
+    (d / "hidden").write_bytes(hidden)
+    return d
+
+
 def state(d):
     return snapshot(d), (d / "db/history.sf3").read_bytes()
 
@@ -51,10 +84,18 @@ def settled(d):
 
 
 def launch(d, *, flavor="R", wide=True, mode="build", jobs=1, target="", cache=False,
-           store=None, point="", nth=0, marker="", crash="", crash_nth=0):
+           store=None, point="", nth=0, marker="", crash="", crash_nth=0, cancel_marker="",
+           log=None, workload="", commit_gate="", start_go="", creationflags=0):
     cmd = [driver, worker, flavor, str(int(wide)), mode, str(jobs), target, str(int(cache)),
-           store.as_posix() if store else "", point, str(nth), marker, crash, str(crash_nth)]
-    return sp.Popen(cmd, cwd=d, text=True, stdout=sp.PIPE, stderr=sp.PIPE)
+           store.as_posix() if store else "", point, str(nth), marker, crash, str(crash_nth),
+           cancel_marker, workload, commit_gate, start_go]
+    if log is not None:
+        # A crash may leave children holding the test's standard handles. A
+        # regular file avoids waiting for pipe EOF until those children exit.
+        with open(log, "wb") as out:
+            return sp.Popen(cmd, cwd=d, stdout=out, stderr=out, creationflags=creationflags)
+    return sp.Popen(cmd, cwd=d, text=True, stdout=sp.PIPE, stderr=sp.PIPE,
+                    creationflags=creationflags)
 
 
 def result(child, failure=False):
@@ -493,6 +534,402 @@ def crash_shared(base):
           "results OK", flush=True)
 
 
+def every_crash_case(report):
+    for name, count in report["crash_calls"].items():
+        if name.startswith("rollback"):
+            continue
+        for nth in range(1, count + 1):
+            yield name, nth
+    for name, count in report["event_calls"].items():
+        for nth in range(1, count + 1):
+            yield name, nth
+
+
+def crash_kinds(base):
+    def edit(d):
+        (d / "src/seed").write_bytes(b"kind-edit")
+
+    for cache in (False, True):
+        template = kinds_workspace(base / f"crash-kinds-template-{int(cache)}")
+        built = build(template, workload="kinds", jobs=1, cache=cache)
+        assert kinds_products(template) == kinds_expected(template), built
+        probe = base / f"crash-kinds-probe-{int(cache)}"
+        reset_tree(template, probe)
+        edit(probe)
+        counts = build(probe, workload="kinds", jobs=1, cache=cache)
+        assert kinds_products(probe) == kinds_expected(probe), counts
+        assert counts["started"] == 3, counts
+        case = base / f"crash-kinds-case-{int(cache)}"
+        total = 0
+        for point, nth in crash_cases(counts):
+            reset_tree(template, case)
+            edit(case)
+            child = launch(case, workload="kinds", jobs=1, cache=cache, crash=point,
+                           crash_nth=nth)
+            out, err = child.communicate(timeout=60)
+            if child.returncode != 99:
+                raise AssertionError(("kinds", cache, point, nth, child.returncode, out, err))
+            report = build(case, workload="kinds", jobs=1, cache=cache)
+            assert kinds_products(case) == kinds_expected(case), (cache, point, nth, report)
+            again = build(case, workload="kinds", jobs=1, cache=cache)
+            assert not again["started"] and again["reused"] == 3 and not again["commits"], (
+                cache, point, nth, again)
+            total += 1
+        print(f"Crash: tree/program {'cache' if cache else 'cold'} {total} kill points converge "
+              "and reuse OK", flush=True)
+
+
+def crash_clean(base):
+    def check(d, workload):
+        if workload == "kinds":
+            assert kinds_products(d) == kinds_expected(d), (d, kinds_products(d))
+        else:
+            assert products(d) == expected(d), (d, products(d), expected(d))
+
+    def sweep(template, label, workload):
+        case = base / f"crash-clean-{label}"
+        probe = base / f"crash-clean-{label}-probe"
+        reset_tree(template, probe)
+        counts = build(probe, mode="clean", workload=workload, jobs=1)
+        total = 0
+        for point, nth in every_crash_case(counts):
+            reset_tree(template, case)
+            child = launch(case, mode="clean", workload=workload, jobs=1, crash=point,
+                           crash_nth=nth)
+            out, err = child.communicate(timeout=60)
+            if child.returncode != 99:
+                raise AssertionError((label, point, nth, child.returncode, out, err))
+            report = build(case, workload=workload, jobs=1)
+            check(case, workload)
+            again = build(case, workload=workload, jobs=1)
+            assert not again["started"] and not again["commits"], (label, point, nth, report, again)
+            total += 1
+        assert total, counts
+        print(f"Crash: clean {label} {total} kill points recover and reuse OK", flush=True)
+
+    template = workspace(base / "crash-clean-template")
+    build(template, jobs=1)
+    sweep(template, "files", "")
+    kinds = kinds_workspace(base / "crash-clean-kinds-template")
+    build(kinds, workload="kinds", jobs=1)
+    sweep(kinds, "tree-program", "kinds")
+
+
+def crash_tickets(base):
+    names = ("ticket-abc123", "ticket-zzzz99", ".sf-tmp.ABC123")
+    fixture = base / "ticket-fixture"
+    if fixture.exists():
+        shutil.rmtree(fixture)
+    (fixture / "db/pending").mkdir(parents=True)
+    for name in names:
+        (fixture / "db/pending" / name).write_bytes(b"")
+    result_dir = base / "ticket-probe"
+    reset_tree(fixture, result_dir)
+    child = launch(result_dir, workload="recover", jobs=1)
+    out, err = child.communicate(timeout=60)
+    assert child.returncode == 0 and out, (child.returncode, out, err)
+    report = json.loads(out)
+    assert report["confirmed"] == len(names), (report, err)
+    assert not any(p.is_file() for p in (result_dir / "db/pending").iterdir())
+
+    case = base / "ticket-case"
+    total = 0
+    for point in ("remove", "removed"):
+        for nth in range(1, len(names) + 1):
+            reset_tree(fixture, case)
+            child = launch(case, workload="recover", jobs=1, crash=point, crash_nth=nth)
+            out, err = child.communicate(timeout=60)
+            assert child.returncode == 99, (point, nth, child.returncode, out, err)
+            child = launch(case, workload="recover", jobs=1)
+            out, err = child.communicate(timeout=60)
+            assert child.returncode == 0 and out, (point, nth, child.returncode, out, err)
+            report = json.loads(out)
+            remaining = len(names) - (nth - 1 if point == "remove" else nth)
+            assert report["confirmed"] == remaining, (point, nth, report)
+            assert not any(p.is_file() for p in (case / "db/pending").iterdir())
+            total += 1
+    print(f"Crash: pending remote ticket recovery {total} kill points complete without losing "
+          "the state lock OK", flush=True)
+
+
+def shared_publication(base):
+    def check_conflict(d, hidden):
+        assert (d / "out/conflict").read_bytes() == hidden
+
+    # Two writers of the same action: one publishes while the other is paused
+    # after local commit but before shared publication. The paused writer must
+    # keep the existing manifest, and a fresh reader must hit it.
+    store = base / "shared-same-store"
+    if store.exists():
+        shutil.rmtree(store)
+    first = conflict_workspace(base / "shared-same-first", b"same")
+    second = conflict_workspace(base / "shared-same-second", b"same")
+    paused = launch(first, workload="conflict", store=store, jobs=1, commit_gate="commit-ready")
+    wait_for([first / "commit-ready"], [paused])
+    publish = build(second, workload="conflict", store=store, jobs=1)
+    check_conflict(second, b"same")
+    assert publish["stores"] >= 1, publish
+    (first / "commit-ready.go").touch()
+    report, err = result(paused)
+    check_conflict(first, b"same")
+    assert report["started"] == 1 and not report["warnings"], (report, err)
+    reader = conflict_workspace(base / "shared-same-reader", b"same")
+    hit = build(reader, workload="conflict", mode="shared-ro", store=store, jobs=1)
+    check_conflict(reader, b"same")
+    assert not hit["started"] and hit["shared"] >= 1, hit
+    print("Shared concurrency: paused publisher keeps an identical manifest and a reader hits OK",
+          flush=True)
+
+    # The same interleaving with different hidden results must quarantine the
+    # key before a third workspace can select either result.
+    store = base / "shared-conflict-store"
+    if store.exists():
+        shutil.rmtree(store)
+    first = conflict_workspace(base / "shared-conflict-first", b"first")
+    second = conflict_workspace(base / "shared-conflict-second", b"second")
+    paused = launch(first, workload="conflict", store=store, jobs=1, commit_gate="commit-ready")
+    wait_for([first / "commit-ready"], [paused])
+    publish = build(second, workload="conflict", store=store, jobs=1)
+    check_conflict(second, b"second")
+    assert publish["stores"] >= 1, publish
+    (first / "commit-ready.go").touch()
+    report, err = result(paused)
+    check_conflict(first, b"first")
+    assert report["warnings"] >= 1, (report, err)
+    conflicts = list((store / "sf3-v1/conflicts").glob("*"))
+    assert conflicts, store
+    third = conflict_workspace(base / "shared-conflict-third", b"third")
+    miss = build(third, workload="conflict", mode="shared-ro", store=store, jobs=1)
+    check_conflict(third, b"third")
+    assert miss["started"] == 1 and miss["warnings"] >= 1 and miss["shared"] == 0, miss
+    print("Shared concurrency: different result quarantines the key before a reader runs OK",
+          flush=True)
+
+
+def shared_corruption(base):
+    def edit(d):
+        (d / "src/left").write_text("corrupt-left")
+        (d / "src/right").write_text("corrupt-right")
+
+    template = workspace(base / "shared-corrupt-template")
+    build(template, jobs=1)
+    store = base / "shared-corrupt-store"
+    if store.exists():
+        shutil.rmtree(store)
+    producer = base / "shared-corrupt-producer"
+    reset_tree(template, producer)
+    edit(producer)
+    report = build(producer, mode="rebuild", store=store, jobs=1)
+    assert products(producer) == expected(producer) and report["stores"], report
+    files = []
+    for sub in ("actions", "cas"):
+        directory = store / "sf3-v1" / sub
+        if directory.is_dir():
+            files += sorted(p for p in directory.iterdir() if p.is_file())
+    assert files
+    total = 0
+    for index, path in enumerate(files):
+        variant = base / f"shared-corrupt-{index}"
+        if variant.exists():
+            shutil.rmtree(variant)
+        shutil.copytree(store, variant)
+        target = variant / path.relative_to(store)
+        data = target.read_bytes()
+        target.write_bytes(data[:len(data) // 2] if len(data) > 8 else b"bad")
+        reader = base / f"shared-corrupt-reader-{index}"
+        reset_tree(template, reader)
+        edit(reader)
+        rebuilt = build(reader, store=variant, jobs=1)
+        assert products(reader) == expected(reader), (index, path.name, rebuilt)
+        fresh = base / f"shared-corrupt-fresh-{index}"
+        reset_tree(template, fresh)
+        edit(fresh)
+        hit = build(fresh, store=variant, mode="shared-ro", jobs=1)
+        assert products(fresh) == expected(fresh), (index, path.name, hit)
+        assert not hit["started"] and hit["shared"] >= 1, (index, path.name, hit)
+        total += 1
+    print(f"Shared corruption: {total} truncated manifests/blobs rebuilt and reused safely OK",
+          flush=True)
+
+
+def crash_recipe(base, cc):
+    def quoted(text):
+        return text.replace("\\", "\\\\").replace('"', '\\"')
+
+    def source(cl):
+        driver = "SF_DRIVER_GNU"
+        if cc == "cl":
+            driver = "SF_DRIVER_MSVC"
+        elif cc == "clang-cl":
+            driver = "SF_DRIVER_CLANG_CL"
+        flags = ["/D_CRT_SECURE_NO_WARNINGS", "/I.", f"/I{ROOT / 'tests/stress'}"]
+        if not cl:
+            flags = ["-I", ".", "-I", str(ROOT / "tests/stress")]
+        flags_text = ", ".join('"' + quoted(str(flag)) + '"' for flag in flags)
+        return "\n".join([
+            "#define SF_BUILD_CLI",
+            '#include "faults.h"',
+            "#include <stdlib.h>",
+            "#include <string.h>",
+            "static void test_select_crash(void) {",
+            '    const char *name = getenv("SF3_STRESS_CRASH");',
+            "    if (!name || !*name) return;",
+            "    for (size_t i = 0; i < CRASH_POINT_COUNT; i++)",
+            "        if (!strcmp(name, crash_names[i])) crash_selected = (enum CrashPoint)i;",
+            '    const char *nth = getenv("SF3_STRESS_CRASH_NTH");',
+            "    crash_nth = nth ? (size_t)strtoull(nth, NULL, 10) : 0;",
+            "}",
+            "int main(int argc, char **argv) {",
+            "    test_select_crash();",
+            '    SF_Test tests[] = {{"smoke", SF_ARGS("{app}")}};',
+            "    SF_Project project = {",
+            '        .state = "db",',
+            f'        .toolchain.driver = {driver},',
+            '        .recipe = {.source = "build.c", .compiler = "' + cc + '",',
+            f"                   .driver = {driver}, .flags = SF_ARGS({flags_text})}},",
+            "        SF_TESTS(tests)",
+            "    };",
+            "    return sf_project_main(argc, argv, project);",
+            "}",
+            "",
+        ])
+
+    def compile_image(work, cl):
+        exe = work / ("build.exe" if os.name == "nt" else "build")
+        if cl:
+            command = [cc, "/nologo", "/std:c11", "/utf-8", "/D_CRT_SECURE_NO_WARNINGS",
+                       "/I.", f"/I{ROOT / 'tests/stress'}", "build.c", f"/Fe{exe.name}"]
+        else:
+            command = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I.", "-I",
+                       str(ROOT / "tests/stress"), "build.c", "-o", exe.name]
+        sp.run(command, cwd=work, check=True, timeout=120)
+        old = time.time() - 10
+        os.utime(exe, (old, old))
+        now = time.time()
+        os.utime(work / "build.c", (now, now))
+        return exe
+
+    def run(case, crash="", nth=0):
+        env = dict(os.environ)
+        if crash:
+            env["SF3_STRESS_CRASH"] = crash
+            env["SF3_STRESS_CRASH_NTH"] = str(nth)
+        else:
+            env.pop("SF3_STRESS_CRASH", None)
+            env.pop("SF3_STRESS_CRASH_NTH", None)
+        return sp.run([str(case / ("build.exe" if os.name == "nt" else "build")), "test", "--list"],
+                      cwd=case, env=env, capture_output=True, text=True, timeout=120)
+
+    cl = cc in ("cl", "clang-cl")
+    template = base / "recipe-template"
+    template.mkdir()
+    shutil.copy(ROOT / "dist/sf_build_v3.h", template / "sf_build_v3.h")
+    (template / "build.c").write_text(source(cl), encoding="ascii")
+    compile_image(template, cl)
+    case = base / "recipe-case"
+    total = 0
+    for point in ("spawned", "wait", "move", "moved"):
+        nth = 1
+        while nth <= 16:
+            reset_tree(template, case)
+            child = run(case, point, nth)
+            if child.returncode != 99:
+                assert child.returncode == 0, (point, nth, child.returncode, child.stdout,
+                                               child.stderr)
+                break
+            total += 1
+            try:
+                recovered = run(case)
+                assert recovered.returncode == 0, (point, nth, recovered.stdout, recovered.stderr)
+                settled = run(case)
+                assert settled.returncode == 0 and "RECIPE" not in settled.stderr, (
+                    point, nth, settled.stdout, settled.stderr)
+            except Exception:
+                print(f"Recipe recovery: {point} {nth}", file=sys.stderr)
+                raise
+            nth += 1
+        else:
+            raise AssertionError(("recipe crash count grew unexpectedly", point))
+    assert total, "recipe refresh did not hit any crash point"
+    print(f"Crash: recipe self-refresh {total} kill points leave a usable driver OK", flush=True)
+
+
+def network_cache(base):
+    root = os.environ.get("SF3_NETWORK_CACHE")
+    if not root:
+        print("Network cache: skipped (set SF3_NETWORK_CACHE to an SMB/NFS directory)",
+              flush=True)
+        return
+    root_path = Path(root).resolve()
+    assert root_path.is_dir(), root_path
+    store = root_path / f"sf3-network-{os.getpid()}-{int(time.time() * 1000)}"
+    store.mkdir()
+
+    def edit(d):
+        (d / "src/left").write_text("network-left")
+        (d / "src/right").write_text("network-right")
+
+    try:
+        template = workspace(base / "network-template")
+        build(template, jobs=1)
+        producer = base / "network-producer"
+        reset_tree(template, producer)
+        edit(producer)
+        report = build(producer, mode="rebuild", store=store, jobs=2)
+        assert products(producer) == expected(producer) and report["stores"], report
+        reader = base / "network-reader"
+        reset_tree(template, reader)
+        edit(reader)
+        report = build(reader, store=store, mode="shared-ro", jobs=2)
+        assert products(reader) == expected(reader), report
+        assert not report["started"] and report["shared"] >= 1, report
+
+        # Two publishers, one paused after local commit, exercise the lock
+        # stripe and atomic manifest replacement on the supplied filesystem.
+        conflict = store / "conflict"
+        conflict.mkdir()
+        first = conflict_workspace(base / "network-first", b"same")
+        second = conflict_workspace(base / "network-second", b"same")
+        paused = launch(first, workload="conflict", store=conflict, jobs=2,
+                        commit_gate="commit-ready")
+        wait_for([first / "commit-ready"], [paused])
+        publish = build(second, workload="conflict", store=conflict, jobs=2)
+        assert publish["stores"] >= 1 and (second / "out/conflict").read_bytes() == b"same"
+        (first / "commit-ready.go").touch()
+        report, err = result(paused)
+        assert report["started"] == 1 and not report["warnings"], (report, err)
+        assert (first / "out/conflict").read_bytes() == b"same"
+        hit = conflict_workspace(base / "network-hit", b"same")
+        report = build(hit, workload="conflict", store=conflict, mode="shared-ro", jobs=2)
+        assert not report["started"] and report["shared"] >= 1, report
+        assert (hit / "out/conflict").read_bytes() == b"same"
+
+        # Truncate a manifest on the network cache. The next normal reader
+        # repairs it; the following read-only reader must hit the repaired one.
+        actions = sorted(p for p in (store / "sf3-v1/actions").iterdir() if p.is_file())
+        assert actions
+        data = actions[0].read_bytes()
+        actions[0].write_bytes(data[:len(data) // 2])
+        repair = base / "network-repair"
+        reset_tree(template, repair)
+        edit(repair)
+        report = build(repair, store=store, jobs=2)
+        assert products(repair) == expected(repair), report
+        fresh = base / "network-fresh"
+        reset_tree(template, fresh)
+        edit(fresh)
+        report = build(fresh, store=store, mode="shared-ro", jobs=2)
+        assert products(fresh) == expected(fresh), report
+        assert not report["started"] and report["shared"] >= 1, report
+        print("Network cache: lock, atomic manifest replacement, repair and fresh reads OK",
+              flush=True)
+    finally:
+        try:
+            shutil.rmtree(store)
+        except OSError as error:
+            print(f"Network cache: cleanup left {store}: {error}", flush=True)
+
+
 def recovery(base):
     def fresh(name):
         d = base / name
@@ -628,20 +1065,192 @@ def recovery(base):
     print("Recovery: partial-target journal does not claim unobserved outputs OK", flush=True)
 
 
+def lifecycle(base):
+    def release_files(d):
+        try:
+            (d / "release").touch()
+        except OSError:
+            pass
+
+    # Kill the engine immediately after creating a worker that has a child of
+    # its own. Both remain alive until we release the gate. A new build must
+    # get the state lock and converge; the late staging write must not publish.
+    d = workspace(base / "life-spawn-nested")
+    (d / "gate").touch()
+    log = base / "life-spawn-nested.log"
+    child = launch(d, flavor="Lchild", target="out/right", jobs=1, crash="spawned",
+                   crash_nth=1, log=log)
+    try:
+        child.communicate(timeout=60)
+        assert child.returncode == 99, (child.returncode, log.read_text(errors="replace"))
+        wait_for([d / "ready-Lchild", d / "ready-leaf"], [])
+        assert not (d / "finished-leaf").exists()
+        assert not (d / "finished-Lchild").exists()
+        (d / "gate").unlink()
+        report = build(d, jobs=1, flavor="R")
+        assert products(d) == expected(d, flavor="R"), report
+        reusable(d, check_temps=False, jobs=1, flavor="R")
+        (d / "release").touch()
+        wait_for([d / "finished-leaf", d / "finished-Lchild"], [])
+        assert products(d) == expected(d, flavor="R")
+        reusable(d, check_temps=False, jobs=1, flavor="R")
+    finally:
+        release_files(d)
+    print("Lifecycle: spawn crash with live child/grandchild releases lock, ignores late write "
+          "and recovers OK", flush=True)
+
+    # Kill while the engine is blocked waiting for a live worker.
+    d = workspace(base / "life-wait")
+    (d / "gate").touch()
+    log = base / "life-wait.log"
+    child = launch(d, flavor="L", target="out/right", jobs=1, crash="wait", crash_nth=1, log=log)
+    try:
+        child.communicate(timeout=60)
+        assert child.returncode == 99, (child.returncode, log.read_text(errors="replace"))
+        wait_for([d / "ready-L"], [])
+        (d / "gate").unlink()
+        report = build(d, jobs=1, flavor="R")
+        assert products(d) == expected(d, flavor="R"), report
+        reusable(d, check_temps=False, jobs=1, flavor="R")
+        (d / "release").touch()
+        wait_for([d / "finished-L"], [])
+        assert products(d) == expected(d, flavor="R")
+        reusable(d, check_temps=False, jobs=1, flavor="R")
+    finally:
+        release_files(d)
+    print("Lifecycle: wait crash with live worker recovers before the late staging write OK",
+          flush=True)
+
+    # Cancellation while the child is alive is observed at the next barrier;
+    # the child finishes, the build does not commit and the tree converges.
+    d = workspace(base / "life-cancel")
+    (d / "gate").touch()
+    child = launch(d, flavor="L", target="out/right", jobs=1, cancel_marker="cancel-now")
+    try:
+        wait_for([d / "ready-L"], [child])
+        (d / "cancel-now").touch()
+        # Cancellation is cooperative while the scheduler waits for a live
+        # child: no result is invented and the process stays blocked.
+        time.sleep(0.25)
+        assert child.poll() is None and not (d / "finished-L").exists()
+        started = time.monotonic()
+        (d / "release").touch()
+        report, err = result(child, failure=True)
+        assert time.monotonic() - started < 10
+        assert report["started"] == 1 and not report["commits"], (report, err)
+        wait_for([d / "finished-L"], [])
+        (d / "gate").unlink()
+        report = build(d, jobs=1, flavor="R")
+        assert products(d) == expected(d, flavor="R"), report
+        reusable(d, check_temps=False, jobs=1, flavor="R")
+    finally:
+        release_files(d)
+    print("Lifecycle: cancellation with a live child ends without commit and recovers OK",
+          flush=True)
+
+    # CTRL_BREAK is the programmatically reachable Windows console event.
+    # Driver and worker share a new process group and receive it by default.
+    if os.name == "nt":
+        d = workspace(base / "life-ctrl-break")
+        (d / "gate").touch()
+        log = base / "life-ctrl-break.log"
+        flags = getattr(sp, "CREATE_NEW_PROCESS_GROUP", 0)
+        child = launch(d, flavor="L", target="out/right", jobs=1, log=log,
+                       creationflags=flags)
+        sent = False
+        try:
+            wait_for([d / "ready-L"], [child])
+            try:
+                os.kill(child.pid, signal.CTRL_BREAK_EVENT)
+                sent = True
+            except OSError as error:
+                print(f"Lifecycle: CTRL_BREAK skipped ({error})", flush=True)
+            if sent:
+                child.wait(timeout=30)
+                assert child.returncode not in (0, 99), (
+                    child.returncode, log.read_text(errors="replace"))
+                (d / "gate").unlink()
+                report = build(d, jobs=1, flavor="R")
+                assert products(d) == expected(d, flavor="R"), report
+                reusable(d, check_temps=False, jobs=1, flavor="R")
+                print("Lifecycle: CTRL_BREAK terminates with the live worker and recovers OK",
+                      flush=True)
+            else:
+                (d / "gate").unlink()
+                (d / "release").touch()
+                child.wait(timeout=60)
+        finally:
+            release_files(d)
+
+    # POSIX signal termination while a worker is waiting: recovery and late
+    # write safety must match an abrupt process kill.
+    if os.name != "nt":
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            d = workspace(base / f"life-signal-{sig.name.lower()}")
+            (d / "gate").touch()
+            log = base / f"life-signal-{sig.name.lower()}.log"
+            child = launch(d, flavor="L", target="out/right", jobs=1, log=log)
+            try:
+                wait_for([d / "ready-L"], [child])
+                child.send_signal(sig)
+                child.communicate(timeout=30)
+                assert child.returncode == -sig.value, (
+                    sig.name, child.returncode, log.read_text(errors="replace"))
+                (d / "gate").unlink()
+                report = build(d, jobs=1, flavor="R")
+                assert products(d) == expected(d, flavor="R"), report
+                reusable(d, check_temps=False, jobs=1, flavor="R")
+                (d / "release").touch()
+                wait_for([d / "finished-L"], [])
+                assert products(d) == expected(d, flavor="R")
+                reusable(d, check_temps=False, jobs=1, flavor="R")
+            finally:
+                release_files(d)
+        print("Lifecycle: SIGTERM/SIGINT with a live worker leave a recoverable state OK",
+              flush=True)
+    else:
+        print("Lifecycle: POSIX signal cases skipped on Windows", flush=True)
+
+
 def memory(base):
     def edit(d):
         (d / "src/left").write_text("memory-left")
         (d / "src/right").write_text("memory-right")
 
-    def sweep(d, template, label, prepare, opts):
+    def sweep(d, template, label, prepare, opts, recover=None, stores=None, after=None,
+              check=None, limit=None):
+        recover = dict(opts if recover is None else recover)
+        opts = dict(opts)
+        probe_opts = dict(opts)
+        if stores is not None:
+            probe_opts["store"] = stores / "probe"
+            if probe_opts["store"].exists():
+                shutil.rmtree(probe_opts["store"])
         reset_tree(template, d)
         prepare(d)
-        count = build(d, **opts)["calls"]["alloc"]
+        count = build(d, **probe_opts)["calls"]["alloc"]
         assert count > 0, (label, count)
-        for nth in range(1, count + 1):
+        if check:
+            check(d)
+        else:
+            assert products(d) == expected(d), label
+        if limit and count > limit:
+            positions = {0, count - 1} | {round(i * (count - 1) / (limit - 1))
+                                         for i in range(limit)}
+            points = [position + 1 for position in sorted(positions)]
+        else:
+            points = list(range(1, count + 1))
+        for nth in points:
             reset_tree(template, d)
             prepare(d)
-            child = launch(d, point="alloc", nth=nth, **opts)
+            run_opts = dict(opts)
+            store = None
+            if stores is not None:
+                store = stores / str(nth)
+                if store.exists():
+                    shutil.rmtree(store)
+                run_opts["store"] = store
+            child = launch(d, point="alloc", nth=nth, **run_opts)
             try:
                 out, err = child.communicate(timeout=60)
             except sp.TimeoutExpired:
@@ -651,13 +1260,24 @@ def memory(base):
             if child.returncode != 1 or out or "out of memory" not in err:
                 raise AssertionError((label, nth, child.returncode, out, err))
             try:
-                build(d, **opts)
-                assert products(d) == expected(d), (label, nth)
-                reusable(d, check_temps=False, **opts)
+                build(d, **recover)
+                if check:
+                    check(d)
+                else:
+                    assert products(d) == expected(d), (label, nth)
+                reusable(d, check_temps=False, **recover)
+                if after:
+                    after(d, store)
             except Exception:
                 print(f"Memory recovery: {label} allocation {nth}/{count}", file=sys.stderr)
                 raise
-        print(f"Memory: {label} {count} allocation failures recover and reuse OK", flush=True)
+            if store is not None and store.exists():
+                shutil.rmtree(store)
+        if len(points) == count:
+            print(f"Memory: {label} {count} allocation failures recover and reuse OK", flush=True)
+        else:
+            print(f"Memory: {label} {len(points)}/{count} deterministic allocation failures "
+                  "recover and reuse OK", flush=True)
 
     d = base / "memory-case"
     empty = workspace(base / "memory-empty-template")
@@ -669,6 +1289,44 @@ def memory(base):
     reset_tree(d, warm_template)
     sweep(d, warm_template, "incremental-cache", edit, {"cache": True, "jobs": 1})
 
+    reset_tree(warm_template, d)
+    edit(d)
+    sweep(d, warm_template, "verify", edit, {"mode": "verify", "jobs": 1}, {"jobs": 1}, limit=17)
+
+    sweep(d, warm_template, "fast", edit, {"mode": "fast", "jobs": 1}, {"jobs": 1}, limit=17)
+
+    reset_tree(warm_template, d)
+    (d / "out/final").unlink()
+    repair_template = base / "memory-repair-template"
+    reset_tree(d, repair_template)
+    sweep(d, repair_template, "cache-repair", lambda x: None,
+          {"cache": True, "jobs": 1}, {"cache": True, "jobs": 1}, limit=17)
+
+    stores = base / "memory-stores"
+
+    def reader(done, store):
+        reader_dir = base / "memory-shared-reader"
+        reset_tree(warm_template, reader_dir)
+        edit(reader_dir)
+        report = build(reader_dir, jobs=1, store=store)
+        assert products(reader_dir) == expected(reader_dir), report
+        reusable(reader_dir, check_temps=False, jobs=1, store=store)
+
+    sweep(d, warm_template, "shared-cache", edit, {"mode": "rebuild", "jobs": 1},
+          {"jobs": 1}, stores, reader, limit=17)
+
+    kind_template = kinds_workspace(base / "memory-kinds-template")
+    build(kind_template, workload="kinds", jobs=1)
+
+    def kind_edit(x):
+        (x / "src/seed").write_bytes(b"kind-memory")
+
+    def kind_check(x):
+        assert kinds_products(x) == kinds_expected(x), (x, kinds_products(x))
+
+    sweep(d, kind_template, "tree-program", kind_edit, {"workload": "kinds", "jobs": 1},
+          {"workload": "kinds", "jobs": 1}, check=kind_check, limit=17)
+
 
 def main():
     global driver, worker
@@ -676,7 +1334,9 @@ def main():
     parser.add_argument("--cc", default=os.environ.get("CC", "gcc"))
     parser.add_argument("--sanitize", action="store_true", help="instrument the engine with ASan and UBSan")
     parser.add_argument("--suite", choices=("all", "base", "diff", "concurrent", "faults",
-                                           "crash", "recovery", "memory"), default="all")
+                                           "crash", "recovery", "lifecycle", "memory", "extras",
+                                           "shared", "tickets", "recipe", "network"),
+                        default="all")
     parser.add_argument("--seed", type=int, default=31)
     parser.add_argument("--rounds", type=int, default=24)
     parser.add_argument("--baseline", action="store_true", help="disable optimizations (0,0)")
@@ -708,8 +1368,31 @@ def main():
             crash(work)
             crash_rollback(work)
             crash_shared(work)
+            crash_kinds(work)
+            crash_clean(work)
+            crash_tickets(work)
+            shared_publication(work)
+            shared_corruption(work)
+            crash_recipe(work, args.cc)
         if args.suite in ("all", "recovery"):
             recovery(work)
+        if args.suite in ("all", "lifecycle"):
+            lifecycle(work)
+        if args.suite == "extras":
+            crash_kinds(work)
+            crash_clean(work)
+            crash_tickets(work)
+            shared_publication(work)
+            shared_corruption(work)
+        if args.suite == "shared":
+            shared_publication(work)
+            shared_corruption(work)
+        if args.suite == "tickets":
+            crash_tickets(work)
+        if args.suite == "recipe":
+            crash_recipe(work, args.cc)
+        if args.suite == "network":
+            network_cache(work)
         if args.suite in ("all", "memory"):
             memory(work)
 

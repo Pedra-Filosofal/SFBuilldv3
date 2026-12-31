@@ -85,13 +85,10 @@ static bool sfz_compile_recipe(const SF_Recipe *recipe, const char *image, const
         char *backup = sf_arena_join(&a, dir, leaf);
         sf_priv_Stat prior;
         ok = sf_mkdirs(dir) && sfz_product(backup, &prior) != SF_ERROR &&
-             sf_priv_replace(image, backup);
-        if (ok && !sf_priv_win_move(temp, image, 0)) {
-            if (!sf_priv_win_move(backup, image, 0))
-                sfz_error(r, SF_DIAG_OPERATION, SIZE_MAX, backup,
-                          "restore the previous driver from this backup");
-            ok = false;
-        }
+             sf_priv_replace_image(image, temp, backup);
+        if (!ok)
+            sfz_error(r, SF_DIAG_OPERATION, SIZE_MAX, backup,
+                      "replace the recipe image and keep this backup");
 #else
         ok = sf_priv_replace(temp, image);
 #endif

@@ -72,7 +72,9 @@ def equivalence(work):
     required = dict(kernel=32768, graph=4096, plan=512, projection=512, worker=392,
                     publication=32, cache=512, scope=9, history=64, claim=128,
                     diagnosis=25, clean=9, session=64, release=16, host=256,
-                    group=625, impact=8192, native=864, trace=24, wire=300)
+                    group=625, impact=8192, native=864, trace=24, wire=300,
+                    inflight=1024, inflight_clean=64, inflight_want=8, quarantine=8,
+                    later=256)
     if counts != required:
         sys.exit(f"Unexpected Lean domains: {counts}")
     for family, count in required.items():
@@ -169,7 +171,8 @@ def main():
         sp.run([exe], cwd=exe.parent, check=True)
         if args.suite in ("native", "all"):
             if os.name == "nt" or sys.platform == "darwin":
-                for name in ("arena", "native_paths", "builder", "filesystem", "recipe_time"):
+                for name in ("arena", "native_paths", "builder", "filesystem", "recipe_time",
+                             "limits"):
                     exe = compile_test(work, f"tests/integration/{name}.c", args.cc)
                     sp.run([exe], cwd=exe.parent, check=True)
                 sp.run([sys.executable, root / "tests/cli_ux.py", args.cc], check=True)

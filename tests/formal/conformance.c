@@ -1,6 +1,7 @@
 /* Run only inside the disposable workspace created by tools/check.py.
    No expected results are linked into this translation unit. */
 #define SF_BUILD_IMPLEMENTATION
+#define SF_BUILD_CLI
 #include "sf_build_v3.h"
 #ifdef NDEBUG
 #undef NDEBUG
@@ -396,6 +397,156 @@ static unsigned clean(unsigned n) {
     return consume("z") + 4 * consume("a") + 16 * (report.result == SF_ERROR);
 }
 
+static void le32(unsigned char *p, unsigned v) {
+    for (unsigned i = 0; i < 4; i++)
+        p[i] = (unsigned char)(v >> (8 * i));
+}
+
+static unsigned inflight_case(unsigned n) {
+    static const char *const lists[8][3] = {
+        {NULL}, {"a"}, {"a", "z"}, {"a", "m", "z"}, {"a", "a"}, {"z", "a"},
+        {"a", "m", "m"}, {"a", "z", "m"}};
+    static const unsigned counts[8] = {0, 1, 2, 3, 2, 2, 3, 3};
+    static char long_path[65538];
+    unsigned flags = n / 8, pattern = n % 8;
+    const char *paths[4] = {0};
+    unsigned np = counts[pattern];
+    for (unsigned j = 0; j < np; j++)
+        paths[j] = lists[pattern][j];
+    if (flags & 8) {
+        if (!np)
+            np = 1;
+        paths[0] = "a/../b";
+    }
+    if (flags & 64) {
+        memset(long_path, 'a', 65537);
+        long_path[65537] = 0;
+        if (!np)
+            np = 1;
+        paths[np - 1] = long_path;
+    }
+    unsigned header_count = np;
+    if (flags & 16)
+        header_count = np + 1;
+    if (flags & 32)
+        header_count = 1000001u; /* SFZ_MAX + 1; the header undefines the macro */
+    size_t body_len = 12;
+    for (unsigned j = 0; j < np; j++)
+        body_len += 4 + strlen(paths[j]);
+    unsigned char *body = calloc(1, body_len + 32);
+    assert(body);
+    memcpy(body, "SF3I\001\0\0\0", 8);
+    le32(body + 8, header_count);
+    size_t at = 12;
+    for (unsigned j = 0; j < np; j++) {
+        unsigned len = (unsigned)strlen(paths[j]);
+        le32(body + at, len);
+        at += 4;
+        memcpy(body + at, paths[j], len);
+        at += len;
+    }
+    assert(at == body_len);
+    if (flags & 1)
+        body[0] ^= 1;
+    sf_priv_Hash hash = sf_priv_hash_init();
+    sf_priv_hash_add(&hash, body, body_len);
+    SF_Digest digest;
+    sf_priv_hash_end(&hash, digest.bytes);
+    if (flags & 2)
+        digest.bytes[0] ^= 1;
+    assert(sf_remove_tree("inflight_journal"));
+    assert(sf_mkdirs("inflight_journal"));
+    FILE *file = fopen("inflight_journal/inflight.sf3", "wb");
+    assert(file);
+    size_t digest_len = (flags & 4) ? 31 : 32;
+    assert(fwrite(body, 1, body_len, file) == body_len);
+    assert(fwrite(digest.bytes, 1, digest_len, file) == digest_len);
+    assert(!fclose(file));
+    sfz_Claims claims = {0};
+    bool ok = sfz_claims_load("inflight_journal", &claims);
+    bool valid = !flags && pattern >= 1 && pattern <= 3;
+    assert(ok == valid);
+    unsigned result = 0;
+    if (ok) {
+        assert(claims.names.n == counts[pattern]);
+        for (unsigned j = 0; j < claims.names.n; j++)
+            assert(!strcmp(claims.names.v[j], lists[pattern][j]));
+        result = 1 + (unsigned)claims.names.n;
+    }
+    sfz_claims_free(&claims);
+    assert(sf_remove_tree("inflight_journal"));
+    free(body);
+    return result;
+}
+
+static unsigned inflight_clean_case(unsigned n) {
+    static const char *const sorted[] = {"a", "m", "z"};
+    sfz_Claims claims = {0};
+    sfz_History history = {0};
+    unsigned claim_mask = n % 8, history_mask = (n / 8) % 8;
+    history.rows = calloc(3, sizeof *history.rows);
+    assert(history.rows);
+    claims.names.v = calloc(3, sizeof *claims.names.v);
+    assert(claims.names.v);
+    for (unsigned i = 0; i < 3; i++)
+        if (claim_mask & (1u << i)) {
+            char *path = sfz_dup(sorted[i]);
+            claims.names.v[claims.names.n] = path;
+            assert(sfz_insert(&claims.index, path, claims.names.n));
+            claims.names.n++;
+        }
+    for (unsigned i = 0; i < 3; i++)
+        if (history_mask & (1u << i))
+            assert(sfz_insert(&history.index, sorted[i], i));
+    bool ok = sfz_claims_cleanable(&claims, &history);
+    sfz_claims_free(&claims);
+    sfz_history_free(&history);
+    return ok ? 1 : 0;
+}
+
+static unsigned inflight_want_case(unsigned n) {
+    Fixture f = {0};
+    SF_Task tasks[3] = {0};
+    const char *targets[4] = {0};
+    const unsigned order[] = {1, 2, 0};
+    unsigned mask = n == 0 ? 7 : n % 8, wanted = 0;
+    for (unsigned j = 0; j < 3; j++)
+        tasks[j] = (SF_Task){.output = names[j], .argv = cmd};
+    for (unsigned j = 0; j < 3; j++)
+        if (mask & (1u << j))
+            targets[wanted++] = names[j];
+    assert(prepare(&f, tasks, 3, targets));
+    assert(sf_remove_tree("inflight_want_state"));
+    assert(sf_mkdirs("inflight_want_state"));
+    assert(sfz_claims_save("inflight_want_state", &f.g));
+    sfz_Claims claims = {0};
+    assert(sfz_claims_load("inflight_want_state", &claims));
+    unsigned count = 0;
+    for (unsigned j = 0; j < 3; j++)
+        if (mask & (1u << order[j])) {
+            assert(count < claims.names.n);
+            assert(!strcmp(claims.names.v[count], names[order[j]]));
+            count++;
+        }
+    assert(count == claims.names.n);
+    sfz_claims_free(&claims);
+    assert(sf_remove_tree("inflight_want_state"));
+    release(&f);
+    return 1 + count;
+}
+
+static unsigned quarantine_case(unsigned n) {
+    return (unsigned)sfz_manifest_action(bit(n, 0), bit(n, 1), bit(n, 2));
+}
+
+static unsigned later_case(unsigned n) {
+    struct timespec a = {.tv_sec = (time_t)((int)(n % 4) - 1),
+                         .tv_nsec = (long)((int)((n / 4) % 4) - 1)};
+    struct timespec b = {.tv_sec = (time_t)((int)((n / 16) % 4) - 1),
+                         .tv_nsec = (long)((int)((n / 64) % 4) - 1)};
+    return sfz_later(a, b) ? 1 : 0;
+}
+
 static unsigned host_case(unsigned n) {
     const char *part[] = {"", "a", "-", " ", "9", "@", "/", ":"};
     char host[3];
@@ -566,6 +717,16 @@ int main(int argc, char **argv) {
             v = wire_case(n);
         else if (!strcmp(family, "clean"))
             v = clean(n);
+        else if (!strcmp(family, "inflight"))
+            v = inflight_case(n);
+        else if (!strcmp(family, "inflight_clean"))
+            v = inflight_clean_case(n);
+        else if (!strcmp(family, "inflight_want"))
+            v = inflight_want_case(n);
+        else if (!strcmp(family, "quarantine"))
+            v = quarantine_case(n);
+        else if (!strcmp(family, "later"))
+            v = later_case(n);
         else if (!strcmp(family, "session"))
             v = session(n, argv[0]);
         else if (!strcmp(family, "release"))

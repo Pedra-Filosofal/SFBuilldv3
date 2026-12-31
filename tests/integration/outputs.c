@@ -461,11 +461,49 @@ static void retired(void) {
     assert(!exists("prior/a") && !exists("prior/b"));
     puts("Ownership: retired outputs, depfile membership and cleanup preflight OK");
 }
+
+static void claims_guard(void) {
+    assert(sf_mkdirs("claims") && sf_chdir("claims"));
+    put("input", "data");
+    SF_Task task = {.output = "out",
+                    .inputs = SF_ARGS("input"),
+                    .argv = SF_ARGS("sh", "-c", "cp input \"$1\"", "copy", "{out}")};
+    SF_Config cfg = {.state = "db", .tasks = &task, .count = 1,
+                     .environment = SF_ARGS("PATH")};
+    SF_Request request = {.jobs = 1};
+    expect(sf_build(&cfg, request), 1, 0, 0);
+    char *journal = sf_path_join("db", "inflight.sf3"), *tmp = NULL;
+    FILE *f = sfz_stage(journal, &tmp);
+    assert(f);
+    sfz_Writer w = {.f = f, .h = sf_priv_hash_init(), .ok = true};
+    sfz_write(&w, "SF3I\001\0\0\0", 8);
+    sfz_write32(&w, 1);
+    sfz_writepath(&w, "new");
+    assert(sfz_publish(f, tmp, journal, sfz_writer_done(&w)));
+    request.mode = SF_CLEAN;
+    SF_Report report = sf_build(&cfg, request);
+    assert(report.result == SF_ERROR && exists("out"));
+    f = sfz_stage(journal, &tmp);
+    assert(f);
+    w = (sfz_Writer){.f = f, .h = sf_priv_hash_init(), .ok = true};
+    sfz_write(&w, "SF3I\001\0\0\0", 8);
+    sfz_write32(&w, 1);
+    sfz_writepath(&w, "out");
+    assert(sfz_publish(f, tmp, journal, sfz_writer_done(&w)));
+    free(journal);
+    report = sf_build(&cfg, request);
+    assert(report.result == SF_EXECUTED && !exists("out"));
+    assert(sf_chdir(".."));
+    puts("Claims: clean refuses a claimed product absent from history and accepts one in history "
+         "OK");
+}
+
 int main(void) {
     retired();
     multiple();
     mixed();
     projections();
     native();
+    claims_guard();
     return 0;
 }

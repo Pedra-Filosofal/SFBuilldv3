@@ -385,13 +385,10 @@ static SF_Report sfz_session(const SF_Config *cfg, SF_Request request, const SF_
             goto end;
         }
         ctx.claims = &claims.index;
-        if (r->mode == SF_CLEAN) {
-            for (size_t i = 0; i < claims.names.n; i++)
-                if (!sfz_previous(&history, claims.names.v[i])) {
-                    sfz_error(r, SF_DIAG_CHECKPOINT, SIZE_MAX, cfg->state,
-                              "interrupted products remain; run a build before clean");
-                    goto end;
-                }
+        if (r->mode == SF_CLEAN && !sfz_claims_cleanable(&claims, &history)) {
+            sfz_error(r, SF_DIAG_CHECKPOINT, SIZE_MAX, cfg->state,
+                      "interrupted products remain; run a build before clean");
+            goto end;
         }
     }
     if (!sfz_ownership(&ctx))

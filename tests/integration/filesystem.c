@@ -163,6 +163,48 @@ static void copy_tool(void) {
     free(in);
     free(out);
 }
+static bool make_reparse(const char *link, const char *target, bool junction) {
+    char command[1024];
+    snprintf(command, sizeof command, "cmd /c mklink %s \"%s\" \"%s\" >NUL 2>&1",
+             junction ? "/J" : "", link, target);
+    return system(command) == 0 && path_exists(link);
+}
+static void remove_junction(const char *link) {
+    char command[256];
+    snprintf(command, sizeof command, "cmd /c rmdir \"%s\" >NUL 2>&1", link);
+    (void)system(command);
+}
+static bool deny_read(const char *path) {
+    char command[512];
+    snprintf(command, sizeof command, "icacls \"%s\" /grant \"%%USERNAME%%:(F)\" >NUL 2>&1", path);
+    if (system(command) != 0)
+        return false;
+    snprintf(command, sizeof command, "icacls \"%s\" /deny \"%%USERNAME%%:(RD)\" >NUL 2>&1", path);
+    if (system(command) != 0)
+        return false;
+    FILE *f = open_rb(path);
+    if (f) {
+        fclose(f);
+        return false;
+    }
+    return true;
+}
+static bool restore_read(const char *path) {
+    char command[512];
+    snprintf(command, sizeof command, "icacls \"%s\" /remove:d \"%%USERNAME%%\" >NUL 2>&1", path);
+    for (int attempt = 0; attempt < 50; attempt++) {
+        int status = system(command);
+        if (status == 0) {
+            FILE *f = open_rb(path);
+            if (f) {
+                fclose(f);
+                return true;
+            }
+        }
+        Sleep(20);
+    }
+    return false;
+}
 #endif
 static SF_Report run_copy(const char *self, const char *out, const char *in, const char *state) {
     SF_Task task = {.output = out,
@@ -317,6 +359,96 @@ static void locked(const char *self) {
 }
 
 #ifndef _WIN32
+static void hardlinks(const char *self) {
+    assert(sf_mkdirs("hardlinks") && sf_chdir("hardlinks"));
+    put("src", "one");
+    assert(!link("src", "alias"));
+    SF_Task task = {.output = "out",
+                    .inputs = SF_ARGS("src"),
+                    .argv = SF_ARGS(self, "copy", "src", "{out}")};
+    SF_Config cfg = {.state = "state", .tasks = &task, .count = 1,
+                     .environment = SF_ARGS("PATH")};
+    SF_Request request = {.jobs = 1};
+    assert(sf_build(&cfg, request).result == SF_EXECUTED);
+    expect("out", "one");
+    struct stat a, b;
+    assert(!stat("src", &a) && !stat("out", &b) && a.st_ino != b.st_ino);
+    put("alias", "two");
+    assert(sf_build(&cfg, request).result == SF_EXECUTED);
+    expect("out", "two");
+    assert(!link("out", "keep"));
+    put("src", "three");
+    assert(sf_build(&cfg, request).result == SF_EXECUTED);
+    expect("out", "three");
+    expect("keep", "two");
+    request.mode = SF_CLEAN;
+    assert(sf_build(&cfg, request).result == SF_EXECUTED);
+    assert(!path_exists("out") && path_exists("keep"));
+    puts("Filesystem: hardlink inputs rebuild and clean leaves external links intact OK");
+}
+
+static void readonly_dir(const char *self) {
+    assert(sf_mkdirs("readonly-dir") && sf_chdir("readonly-dir"));
+    if (geteuid() == 0) {
+        puts("Filesystem: read-only directory skipped (running as root)");
+        return;
+    }
+    assert(sf_mkdirs("in") && sf_mkdirs("products"));
+    put("in/data", "one");
+    SF_Task task = {.output = "products/out",
+                    .inputs = SF_ARGS("in/data"),
+                    .argv = SF_ARGS(self, "copy", "in/data", "{out}")};
+    SF_Config cfg = {.state = "state", .tasks = &task, .count = 1,
+                     .environment = SF_ARGS("PATH")};
+    SF_Request request = {.jobs = 1};
+    assert(sf_build(&cfg, request).result == SF_EXECUTED);
+    expect("products/out", "one");
+    assert(!chmod("products", 0555));
+    SF_Report report = sf_build(&cfg, request);
+    assert(report.result == SF_REUSED && !report.started);
+    put("in/data", "two");
+    report = sf_build(&cfg, request);
+    assert(report.result == SF_ERROR);
+    expect("products/out", "one");
+    assert(!chmod("products", 0755));
+    assert(sf_build(&cfg, request).result == SF_EXECUTED);
+    expect("products/out", "two");
+    assert(!chmod("products", 0555));
+    request.mode = SF_CLEAN;
+    report = sf_build(&cfg, request);
+    assert(report.result == SF_ERROR && path_exists("products/out"));
+    assert(!chmod("products", 0755));
+    report = sf_build(&cfg, request);
+    assert(report.result == SF_EXECUTED && !path_exists("products/out"));
+    puts("Filesystem: read-only product directory refuses writes/clean and recovers OK");
+}
+
+#ifdef __APPLE__
+static void normalization(const char *self) {
+    assert(sf_mkdirs("normalization") && sf_chdir("normalization"));
+    const char *nfc = "caf\xc3\xa9";
+    const char *nfd = "cafe\xcc\x81";
+    put(nfc, "value");
+    if (path_exists(nfd)) {
+        SF_Report report = run_copy(self, "out", nfd, "state");
+        assert(report.result == SF_EXECUTED);
+        expect("out", "value");
+        put(nfc, "changed");
+        report = run_copy(self, "out", nfd, "state");
+        assert(report.result == SF_EXECUTED);
+        expect("out", "changed");
+        puts("Filesystem: NFC/NFD aliases are one filesystem object and rebuild correctly OK");
+    } else {
+        put(nfd, "other");
+        assert(run_copy(self, "out-a", nfc, "state-a").result == SF_EXECUTED);
+        assert(run_copy(self, "out-b", nfd, "state-b").result == SF_EXECUTED);
+        expect("out-a", "value");
+        expect("out-b", "other");
+        puts("Filesystem: NFC and NFD are distinct files on this volume OK");
+    }
+}
+#endif
+
 static void special(const char *self) {
     assert(sf_mkdirs("special") && sf_chdir("special"));
     put("real", "regular");
@@ -347,6 +479,172 @@ static void special(const char *self) {
     puts("Filesystem: symlink and FIFO inputs are refused without blocking OK");
 }
 #else
+static void reparse(const char *self) {
+    assert(sf_mkdirs("reparse") && sf_chdir("reparse"));
+    assert(sf_mkdirs("target"));
+    put("target/file.txt", "junction");
+    if (!make_reparse("junction", "target", true)) {
+        puts("Filesystem: junction cases skipped (cannot create junction)");
+        return;
+    }
+    SF_Report report = run_copy(self, "out", "junction", "state");
+    assert(report.result == SF_ERROR && !path_exists("out"));
+    report = run_copy(self, "out", "junction/file.txt", "state");
+    assert(report.result == SF_EXECUTED && report.started == 1);
+    expect("out", "junction");
+    put("target/file.txt", "junction-edited");
+    report = run_copy(self, "out", "junction/file.txt", "state");
+    assert(report.result == SF_EXECUTED && report.started == 1);
+    expect("out", "junction-edited");
+    put("real", "symlink");
+    if (make_reparse("file-link", "real", false)) {
+        report = run_copy(self, "linked", "file-link", "link-state");
+        assert(report.result == SF_ERROR && !path_exists("linked"));
+        assert(!remove("file-link"));
+        puts("Filesystem: junction/symlink inputs refused; path through junction follows OS OK");
+    } else {
+        puts("Filesystem: junction input refused; file symlink skipped (no privilege)");
+    }
+    remove_junction("junction");
+}
+
+static void case_collision(const char *self) {
+    assert(sf_mkdirs("case") && sf_chdir("case"));
+    put("one", "1");
+    put("two", "2");
+    SF_Task tasks[] = {
+        {.output = "Out/a",
+         .inputs = SF_ARGS("one"),
+         .argv = SF_ARGS(self, "copy", "one", "{out}")},
+        {.output = "out/A",
+         .inputs = SF_ARGS("two"),
+         .argv = SF_ARGS(self, "copy", "two", "{out}")}};
+    SF_Config cfg = {.state = "db", .tasks = tasks, .count = 2, .environment = SF_ARGS("PATH")};
+    SF_Report report = sf_build(&cfg, (SF_Request){.jobs = 1});
+    assert(report.result == SF_ERROR && !path_exists("Out/a") && !path_exists("db/history.sf3"));
+    puts("Filesystem: case-only product collision is rejected at acceptance, not committed OK");
+}
+
+static void windows_ads_unc(const char *self) {
+    assert(sf_mkdirs("ads") && sf_chdir("ads"));
+    put("input", "data");
+    const char *ads[] = {"out:stream", "out/a:stream", "out/stream:extra"};
+    for (size_t i = 0; i < sizeof ads / sizeof *ads; i++)
+        (void)refused(self, ads[i], "state", SF_DIAG_DECLARATION, "canonical relative path");
+    SF_Task input_ads = {.output = "out",
+                         .inputs = SF_ARGS("input:stream"),
+                         .argv = SF_ARGS(self, "copy", "input:stream", "{out}")};
+    SF_Config cfg = {.state = "db", .tasks = &input_ads, .count = 1,
+                     .environment = SF_ARGS("PATH")};
+    assert(sf_build(&cfg, (SF_Request){.jobs = 1}).result == SF_ERROR);
+    assert(!path_exists("out"));
+    cfg.state = "db:stream";
+    assert(sf_build(&cfg, (SF_Request){.jobs = 1}).result == SF_ERROR);
+    const char *unc = "\\\\server\\share\\out";
+    (void)refused(self, unc, "state", SF_DIAG_DECLARATION, "canonical relative path");
+    SF_Task valid = {.output = "out",
+                     .inputs = SF_ARGS("input"),
+                     .argv = SF_ARGS(self, "copy", "input", "{out}")};
+    cfg = (SF_Config){.state = "\\\\server\\share\\state", .tasks = &valid, .count = 1,
+                      .environment = SF_ARGS("PATH")};
+    assert(sf_build(&cfg, (SF_Request){.jobs = 1}).result == SF_ERROR);
+    assert(!path_exists("out"));
+    cfg = (SF_Config){.state = "db", .tasks = &valid, .count = 1, .environment = SF_ARGS("PATH")};
+    assert(sf_build(&cfg, (SF_Request){.jobs = 1}).result == SF_EXECUTED);
+    expect("out", "data");
+    wchar_t *w = wide_path("out:hidden");
+    HANDLE stream = CreateFileW(w, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+    free(w);
+    assert(stream != INVALID_HANDLE_VALUE);
+    DWORD written = 0;
+    assert(WriteFile(stream, "side", 4, &written, NULL) && written == 4 && CloseHandle(stream));
+    SF_Report report = run_copy(self, "out", "input", "db");
+    assert(report.result == SF_REUSED && !report.started);
+    expect("out", "data");
+    put("input", "changed");
+    report = run_copy(self, "out", "input", "db");
+    assert(report.result == SF_EXECUTED);
+    expect("out", "changed");
+    puts("Filesystem: ADS inputs/outputs/state and UNC paths refused; base file ignores ADS OK");
+}
+
+static void locked_products(const char *self) {
+    assert(sf_mkdirs("locked-products") && sf_chdir("locked-products"));
+    put("input", "one");
+    assert(run_copy(self, "out", "input", "state").result == SF_EXECUTED);
+    put("input", "two");
+    wchar_t *w = wide_path("out");
+    assert(SetFileAttributesW(w, FILE_ATTRIBUTE_READONLY));
+    SF_Report report = run_copy(self, "out", "input", "state");
+    assert(report.result == SF_ERROR);
+    expect("out", "one");
+    assert(SetFileAttributesW(w, FILE_ATTRIBUTE_NORMAL));
+    free(w);
+    report = run_copy(self, "out", "input", "state");
+    assert(report.result == SF_EXECUTED);
+    expect("out", "two");
+    put("input", "three");
+    w = wide_path("out");
+    HANDLE hold = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    free(w);
+    assert(hold != INVALID_HANDLE_VALUE);
+    report = run_copy(self, "out", "input", "state");
+    assert(report.result == SF_ERROR);
+    expect("out", "two");
+    assert(CloseHandle(hold));
+    report = run_copy(self, "out", "input", "state");
+    assert(report.result == SF_EXECUTED);
+    expect("out", "three");
+    put("secret", "classified");
+    assert(run_copy(self, "acl-out", "secret", "acl-state").result == SF_EXECUTED);
+    if (!deny_read("secret")) {
+        puts("Filesystem: read-only/locked outputs fail cleanly; ACL case skipped");
+        return;
+    }
+    report = run_copy(self, "acl-out2", "secret", "acl-state");
+    assert(report.result == SF_ERROR && !path_exists("acl-out2"));
+    assert(restore_read("secret"));
+    report = run_copy(self, "acl-out2", "secret", "acl-state");
+    assert(report.result == SF_EXECUTED);
+    expect("acl-out2", "classified");
+    puts("Filesystem: read-only, share-locked and ACL-denied access fail cleanly and recover OK");
+}
+
+static void short_alias(const char *self) {
+    assert(sf_mkdirs("short") && sf_chdir("short"));
+    put("longfilename.txt", "first");
+    wchar_t *w = wide_path("longfilename.txt");
+    wchar_t shortw[4096];
+    DWORD n = GetShortPathNameW(w, shortw, 4096);
+    free(w);
+    if (!n || n >= 4096) {
+        puts("Filesystem: 8.3 alias skipped (no short name)");
+        return;
+    }
+    char *full = from_wide(shortw);
+    const char *name = strrchr(full, '\\');
+    name = name ? name + 1 : full;
+    if (!strcmp(name, "longfilename.txt")) {
+        free(full);
+        puts("Filesystem: 8.3 alias skipped (short names disabled)");
+        return;
+    }
+    char alias[128];
+    assert(strlen(name) < sizeof alias);
+    strcpy(alias, name);
+    free(full);
+    SF_Report report = run_copy(self, "out", alias, "state");
+    assert(report.result == SF_EXECUTED);
+    expect("out", "first");
+    put("longfilename.txt", "second");
+    report = run_copy(self, "out", alias, "state");
+    assert(report.result == SF_EXECUTED);
+    expect("out", "second");
+    puts("Filesystem: 8.3 alias resolves to the same observed input OK");
+}
+
 static void windows_paths(const char *self) {
     assert(sf_mkdirs("windows") && sf_chdir("windows"));
     put("input", "data");
@@ -410,8 +708,26 @@ int main(int argc, char **argv) {
     assert(sf_chdir(".."));
 #ifdef _WIN32
     windows_paths(self);
+    assert(sf_chdir(".."));
+    reparse(self);
+    assert(sf_chdir(".."));
+    case_collision(self);
+    assert(sf_chdir(".."));
+    windows_ads_unc(self);
+    assert(sf_chdir(".."));
+    locked_products(self);
+    assert(sf_chdir(".."));
+    short_alias(self);
 #else
     special(self);
+    assert(sf_chdir(".."));
+    hardlinks(self);
+    assert(sf_chdir(".."));
+    readonly_dir(self);
+#ifdef __APPLE__
+    assert(sf_chdir(".."));
+    normalization(self);
+#endif
 #endif
     free(self);
     puts("Filesystem edge cases OK");

@@ -4,7 +4,7 @@ O modelo descreve quais informações bastam para responder a cada pergunta do m
 
 ## Escopo e critério
 
-Priorizamos propriedades que permitem um modelo independente e uma comparação barata com o código de produção. Cada linha identifica a pergunta, as hipóteses e o alcance da evidência. Os **49.400 casos em 20 famílias** medem o domínio executado. A quantidade de casos não determina uma porcentagem do motor provada.
+Priorizamos propriedades que permitem um modelo independente e uma comparação barata com o código de produção. Cada linha identifica a pergunta, as hipóteses e o alcance da evidência. Os **50.760 casos em 25 famílias** medem o domínio executado. A quantidade de casos não determina uma porcentagem do motor provada.
 
 | Evidência | Alcance |
 |---|---|
@@ -40,6 +40,8 @@ Em [Composition.lean](Composition.lean), uma regra tem uma chave, uma receita, u
 | Consultas de impacto | `reach_exact`, `impact_exact`, `impact_empty` | `impact` · 8.192 casos. Oito DAGs crescentes de três tarefas, oito seleções de alvos, oito máscaras de dependência direta, oito de descoberta sem histórico, consultas diretas e transitivas. Compara os eventos ausente, possível e confirmado. |
 | Campo binário | `wire_roundtrip` | `wire` · 300 arquivos com 12 valores, cinco alinhamentos em torno de 4 KiB e zero a quatro bytes disponíveis. 🔵 Leitor de 32 bits, rejeição de truncamento e domínio do escritor em buffer. |
 | Sessão | `clean_preserves`, `commit_sound`, `checkpoint_trusted` | `clean` · 9 pares de arquivos ausentes, íntegros ou modificados. `session` · 64 execuções nos modos normal e rápido com duas saídas, mudanças após execução, cancelamento e ticket antes do commit. Compara aceitação, marca provisória, produtos, histórico e verificação independente do certificado anterior. |
+| Diário de propriedade | — (modelos `inflightValid` e `inflightCleanable`) | `inflight` · 1.024 casos do parser: listas válidas ordenadas, vazias, duplicadas e fora de ordem; caminho inválido, caminho acima de 65.536 bytes, checksum/magic/truncamento, contagem acima do corpo e acima de 1.000.000. `inflight_clean` · 64 pares de conjuntos claims/histórico para a guarda de `clean`. `inflight_want` · 8 subconjuntos de alvos para confirmar que só produtos `wanted` são gravados. |
+| Quarentena do cache e tempo | `later_iff`, `later_irrefl` | `quarantine` · 8 combinações de marcador de conflito, manifesto existente e igualdade dos produtos. `later` · 256 comparações de `timespec` (segundos e nanossegundos negativos e positivos). As duas comparam apenas decisões puras de `sfz_manifest_action` e `sfz_later`; I/O, corrida entre processos e queda de energia continuam fora do modelo. |
 | Tradução nativa | `link_order`, `explicit_archive` | `native` · 864 combinações de driver, alvo, modo de arquivo, bibliotecas, ordem de objetos e caminhos de busca. Confere aceitação, grafo gerado, ordem dos argumentos, descoberta, publicação e recompilação forçada. ⚪ Gramáticas de depfiles, MSVC JSON e CLI. |
 
 ## Como a evidência é produzida
@@ -69,3 +71,4 @@ Os [testes de execução](../../docs/desenvolvimento.md#fuzzing-incremental-conc
 - Estender a ponte simbólica a cardinalidades arbitrárias, grafos maiores e escalonamento concorrente. Os casos de planejamento usam épocas sintéticas. A execução de processos reais na família `session` usa um produtor de dois arquivos.
 - Verificar os efeitos de falhas de I/O durante o próprio rollback, quedas de energia, remoção de árvores e disputas entre escritores no cache. A lei de restauração pressupõe sucesso das operações de recuperação.
 - Ampliar a verificação das gramáticas de depfiles e JSON, limites dos leitores binários, aliases de caminhos entre plataformas, entrega de sinais, espera e falhas de transporte.
+- Os vetores novos cobrem o parser do diário de propriedade e as decisões puras de `clean` e quarentena; não cobrem a corrida entre processos, a publicação real nem a recuperação de um crash.
